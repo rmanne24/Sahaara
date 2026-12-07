@@ -1,0 +1,99 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --font-scale: 1;
+  --app-font: 'Plus Jakarta Sans', system-ui, sans-serif;
+}
+
+html {
+  font-size: calc(16px * var(--font-scale));
+  -webkit-text-size-adjust: 100%;
+}
+
+html.font-telugu {
+  --app-font: 'Noto Sans Telugu', 'Plus Jakarta Sans', sans-serif;
+}
+
+html.font-hindi {
+  --app-font: 'Noto Sans Devanagari', 'Plus Jakarta Sans', sans-serif;
+}
+
+body {
+  margin: 0;
+  background: #f7f8f5;
+  color: #24352f;
+  font-family: var(--app-font);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* High contrast mode keeps the brand greens but raises separation. */
+html.high-contrast {
+  --tw-prose-body: #000;
+}
+
+html.high-contrast body {
+  background: #ffffff;
+  color: #0b1f19;
+}
+
+html.high-contrast .hc-card {
+  border-color: #104b3c !important;
+  box-shadow: none !important;
+}
+
+html.high-contrast .hc-muted {
+  color: #33443c !important;
+}
+
+html.high-contrast a,
+html.high-contrast button {
+  text-underline-offset: 3px;
+}
+
+*:focus-visible {
+  outline: 3px solid #176b52;
+  outline-offset: 3px;
+  border-radius: 10px;
+}
+
+html.high-contrast *:focus-visible {
+  outline: 4px solid #0b1f19;
+}
+
+::selection {
+  background: #cfe8dd;
+  color: #104b3c;
+}
+
+@layer utilities {
+  .grain {
+    background-image: radial-gradient(rgba(16, 75, 60, 0.06) 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

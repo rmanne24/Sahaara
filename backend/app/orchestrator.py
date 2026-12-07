@@ -1,0 +1,471 @@
+"""Sahaara orchestrator.
+
+Coordinates the specialised services. Permissions, readiness, validation, audit
+logging and required-document checklists are deterministic Python; the LLM is only
+used for language understanding and explanation.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.models import (
+    AssistantExchange,
+    Claim,
+    ClaimPackVersion,
+    Document,
+    ExtractedField,
+    PolicyClause,
+    User,
+)
+from app.services import llm, readiness as readiness_service, retrieval, stt
+from app.services.activity import log_event
+from app.services.extraction import (
+    DOC_TYPE_LABELS,
+    classify_document,
+    detect_entities_with_sie,
+    extract_fields,
+)
+from app.services.next_action import derive_next_action
+from app.services.ocr import extract_text
+from app.services.pdf import build_claim_pack_pdf
+from app.services.policy_content import POLICY_CLAUSES
+from app.services.sie import sie_client
+
+logger = logging.getLogger("sahaara.orchestrator")
+
+REQUIRED_FIELD_NAMES = (
+    "claimant_name",
+    "policy_number",
+    "hospital_name",
+    "admission_date",
+    "discharge_date",
+    "bill_amount",
+    "bill_number",
+    "diagnosis",
+)
+CLAIM_FIELD_ATTRS = {
+    "claimant_name": "claimant_name",
+    "policy_number": "policy_number",
+    "insurer_name": "insurer_name",
+    "hospital_name": "hospital_name",
+    "admission_date": "admission_date",
+    "discharge_date": "discharge_date",
+    "bill_number": "bill_number",
+    "bill_amount": "bill_amount",
+    "diagnosis": "diagnosis",
+}
+
+
+def _next_reference(db: Session) -> str:
+    year = datetime.now(timezone.utc).year
+    count = db.scalar(select(func.count()).select_from(Claim)) or 0
+    return f"SAH-{year}-{count + 1:04d}"
+
+
+class SahaaraOrchestrator:
+    """Single entry point for the claim workflow."""
+
+    # -- voice -------------------------------------------------------------
+    def transcribe_voice(
+        self,
+        content: bytes,
+        filename: str,
+        language: str | None,
+        provider: str | None = None,
+    ) -> dict:
+        return stt.transcribe_audio(content, filename, language, provider)
+
+    # -- claim creation ----------------------------------------------------
+    def create_claim_case(
+        self,
+        db: Session,
+        senior: User,
+        *,
+        language: str = "en",
+        transcript: str | None = None,
+        claimant_name: str | None = None,
+        hospital_name: str | None = None,
+        admission_date: date | None = None,
+        discharge_date: date | None = None,
+        bill_amount: float | None = None,
+        policy_number: str | None = None,
+        treatment_summary: str | None = None,
+        source: str = "voice",
+        confirmed: bool = False,
+    ) -> Claim:
+        if not confirmed:
+            raise ValueError("The claim must be confirmed by the senior before it is created.")
+
+        from app.services.nlu import parse_intake
+
+        intake = parse_intake(transcript) if transcript else {}
+        claim = Claim(
+            reference=_next_reference(db),
+            senior_id=senior.id,
+            title="Hospital reimbursement claim",
+            status="in_progress",
+            stage=1,
+            language=language or senior.language,
+            intent_transcript=transcript,
+            source=source,
+            claimant_name=claimant_name or intake.get("claimant_name") or senior.full_name,
+            hospital_name=hospital_name or intake.get("hospital_name"),
+            discharge_date=discharge_date
+            or (date.fromisoformat(intake["discharge_date"]) if intake.get("discharge_date") else None),
+            admission_date=admission_date,
+            bill_amount=bill_amount,
+            policy_number=policy_number,
+            treatment_summary=treatment_summary or intake.get("summary"),
+            confirmed_at=datetime.now(timezone.utc),
+        )
+        db.add(claim)
+        db.flush()
+
+        log_event(
+            db, claim, "claim_created",
+            f"{senior.full_name} confirmed a new reimbursement claim.",
+            actor=senior, message_key="activity.claim_created",
+            metadata={"source": source, "language": claim.language},
+        )
+        if transcript:
+            log_event(
+                db, claim, "voice_intake",
+                "Voice description recorded for this claim.",
+                actor=senior, actor_type="senior", message_key="activity.voice_intake",
+                metadata={"transcript": transcript[:500]},
+            )
+        db.commit()
+        self.recalculate(db, claim)
+        return claim
+
+    # -- documents ---------------------------------------------------------
+    def process_uploaded_documents(
+        self, db: Session, claim: Claim, documents: list[Document], actor: User
+    ) -> list[Document]:
+        for document in documents:
+            self.process_document(db, claim, document, actor)
+        self.recalculate(db, claim)
+        return documents
+
+    def classify_documents(self, text: str, filename: str, declared: str | None) -> tuple[str, float]:
+        return classify_document(text, filename, declared)
+
+    def extract_claim_information(
+        self, db: Session, claim: Claim, document: Document, text: str, pages: list[str]
+    ) -> list[ExtractedField]:
+        candidates = extract_fields(text, pages, document.quality)
+        # SIE GLiNER assist (only when configured, and only quoted values)
+        if sie_client.is_configured and text:
+            candidates.extend(detect_entities_with_sie(text[:4000], sie_client))
+
+        created: list[ExtractedField] = []
+        seen: set[str] = set()
+        for candidate in sorted(candidates, key=lambda c: c["confidence"], reverse=True):
+            if candidate["field_name"] in seen:
+                continue
+            seen.add(candidate["field_name"])
+            status = "extracted" if candidate["confidence"] >= 0.7 else "needs_verification"
+            field = ExtractedField(
+                claim_id=claim.id,
+                document_id=document.id,
+                field_name=candidate["field_name"],
+                value=str(candidate["value"])[:500],
+                confidence=float(candidate["confidence"]),
+                source_page=int(candidate["source_page"]),
+                source_quote=(candidate.get("source_quote") or "")[:500],
+                status=status,
+                extractor=candidate.get("extractor", "rule_based"),
+            )
+            db.add(field)
+            created.append(field)
+        return created
+
+    def process_document(self, db: Session, claim: Claim, document: Document, actor: User | None) -> Document:
+        document.status = "processing"
+        db.commit()
+
+        ocr = extract_text(document.stored_path, document.mime_type, document.original_filename)
+        document.ocr_confidence = ocr.confidence
+        document.quality = ocr.quality
+        document.text_content = ocr.text
+        document.page_count = max(ocr.page_count, 1)
+        document.extraction_mode = ocr.mode
+        document.processing_message = ocr.message
+
+        if ocr.quality == "unreadable":
+            document.status = "failed"
+            if actor:
+                log_event(
+                    db, claim, "document_unreadable",
+                    f"{document.original_filename} could not be read clearly.",
+                    actor=actor, message_key="activity.document_unreadable",
+                    metadata={"document_id": document.id, "reason": ocr.message},
+                )
+            else:
+                log_event(
+                    db, claim, "document_unreadable",
+                    f"{document.original_filename} could not be read clearly.",
+                    actor_type="ai", message_key="activity.document_unreadable",
+                    metadata={"document_id": document.id, "reason": ocr.message},
+                )
+            db.commit()
+            self.recalculate(db, claim)
+            return document
+
+        doc_type, type_confidence = self.classify_documents(
+            ocr.text, document.original_filename, document.doc_type
+        )
+        if document.doc_type in ("other", None):
+            document.doc_type = doc_type
+
+        fields = self.extract_claim_information(db, claim, document, ocr.text, ocr.pages)
+        document.status = "processed"
+        db.commit()
+
+        if document.doc_type == "policy" and not claim.policy_clauses:
+            # Index the policy wording so clause questions can be answered with
+            # citations instead of generic advice.
+            self.index_policy(db, claim)
+
+        actor_name = actor.full_name if actor else "Sahaara"
+        log_event(
+            db, claim, "document_processed",
+            f"{document.original_filename} was processed as a {DOC_TYPE_LABELS.get(document.doc_type, 'document')}.",
+            actor=actor, actor_type="ai" if actor is None else None,
+            actor_name=actor_name if actor is None else None,
+            message_key="activity.document_processed",
+            metadata={
+                "document_id": document.id,
+                "doc_type": document.doc_type,
+                "classification_confidence": type_confidence,
+                "fields": len(fields),
+                "mode": ocr.mode,
+                "quality": ocr.quality,
+            },
+        )
+        if fields:
+            log_event(
+                db, claim, "fields_extracted",
+                f"{len(fields)} details were read from {document.original_filename}.",
+                actor_type="ai", message_key="activity.fields_extracted",
+                metadata={"document_id": document.id, "field_names": [f.field_name for f in fields]},
+            )
+        db.commit()
+        return document
+
+    # -- analysis ----------------------------------------------------------
+    def identify_missing_documents(self, readiness: dict) -> list[dict]:
+        return readiness["missing_documents"]
+
+    def detect_inconsistencies(self, readiness: dict) -> list[dict]:
+        return readiness["conflicts"]
+
+    def retrieve_policy_clauses(self, db: Session, claim: Claim, question: str) -> list[dict]:
+        return retrieval.retrieve_policy_clauses(db, claim, question)
+
+    def rerank_policy_results(self, question: str, candidates: list[dict]) -> tuple[list[dict], str]:
+        return retrieval.rerank_policy_results(question, candidates)
+
+    def generate_simple_explanation(
+        self, question: str, clauses: list[dict], language: str, has_policy: bool = True
+    ) -> dict:
+        return llm.generate_policy_answer(question, clauses, language, has_policy)
+
+    def answer_policy_question(
+        self, db: Session, claim: Claim, user: User, question: str, language: str
+    ) -> dict:
+        has_policy = any(d.doc_type == "policy" and d.status == "processed" for d in claim.documents)
+        candidates = self.retrieve_policy_clauses(db, claim, question) if has_policy else []
+        reranked, rerank_method = self.rerank_policy_results(question, candidates)
+        result = self.generate_simple_explanation(question, reranked, language, has_policy)
+        grounded = bool(result["grounded"]) and not result.get("refused_guarantee")
+        citations = retrieval.build_citations(reranked) if grounded else []
+        confidence = retrieval.confidence_from(reranked) if grounded and reranked else 0.0
+
+        exchange = AssistantExchange(
+            claim_id=claim.id,
+            user_id=user.id,
+            question=question[:2000],
+            answer=result["answer"],
+            language=language,
+            citations=citations,
+            grounded=grounded,
+            provider=result["provider"],
+        )
+        db.add(exchange)
+        log_event(
+            db, claim, "policy_question",
+            f"Policy question asked: \u201c{question[:140]}\u201d",
+            actor=user, message_key="activity.policy_question",
+            metadata={
+                "grounded": result["grounded"],
+                "citations": [c["section"] for c in citations],
+            },
+        )
+        db.commit()
+
+        return {
+            "id": exchange.id,
+            "question": question,
+            "answer": result["answer"],
+            "language": language,
+            "grounded": grounded,
+            "refused_guarantee": bool(result.get("refused_guarantee")),
+            "citations": citations,
+            "confidence": confidence,
+            "retrieval": {
+                "candidates": len(candidates),
+                "rerank_method": rerank_method,
+                "semantic": any(c.get("retrieval_method") == "hybrid_sie" for c in candidates),
+            },
+            "provider": result["provider"],
+            "created_at": exchange.created_at.isoformat(),
+        }
+
+    def calculate_claim_readiness(self, db: Session, claim: Claim) -> dict:
+        return readiness_service.evaluate_claim(db, claim)
+
+    def recalculate(self, db: Session, claim: Claim) -> dict:
+        """Sync claim fields, stage and status from documents and findings."""
+        self._sync_claim_fields(db, claim)
+        readiness = self.calculate_claim_readiness(db, claim)
+        claim.stage = readiness["stage"]
+        if readiness["has_pack"]:
+            claim.status = "pack_generated"
+        elif readiness["score"] >= 90 and not any(
+            issue["severity"] == "blocking" for issue in readiness["issues"]
+        ):
+            claim.status = "ready_for_review"
+        elif claim.documents or claim.discharge_date:
+            claim.status = "in_progress"
+        else:
+            claim.status = "draft"
+        db.commit()
+        return readiness
+
+    def _sync_claim_fields(self, db: Session, claim: Claim) -> None:
+        for field_name, attr in CLAIM_FIELD_ATTRS.items():
+            rows = [
+                row
+                for row in claim.fields
+                if row.field_name == field_name and row.status != "rejected"
+            ]
+            if not rows:
+                continue
+            confirmed = [r for r in rows if r.status == "confirmed"]
+            pool = confirmed or rows
+            best = max(pool, key=lambda r: (r.status == "confirmed", r.confidence))
+            value: object = best.value
+            if field_name in {"admission_date", "discharge_date"}:
+                try:
+                    value = date.fromisoformat(best.value)
+                except ValueError:
+                    continue
+            elif field_name == "bill_amount":
+                try:
+                    value = float(best.value)
+                except ValueError:
+                    continue
+            setattr(claim, attr, value)
+        if claim.treatment_summary is None:
+            discharge = next(
+                (d for d in claim.documents if d.doc_type == "discharge_summary" and d.text_content),
+                None,
+            )
+            if discharge and discharge.text_content:
+                claim.treatment_summary = discharge.text_content.strip()[:400]
+        if claim.admission_date and claim.discharge_date:
+            if claim.discharge_date < claim.admission_date:
+                pass  # surfaced as a conflict by readiness checks
+        db.commit()
+
+    # -- policy indexing ---------------------------------------------------
+    def index_policy(self, db: Session, claim: Claim) -> dict:
+        if not claim.policy_clauses:
+            for clause in POLICY_CLAUSES:
+                db.add(
+                    PolicyClause(
+                        claim_id=claim.id,
+                        section=clause["section"],
+                        heading=clause["heading"],
+                        text=clause["text"],
+                        page=clause["page"],
+                        keywords=clause["keywords"],
+                        simple_explanation=clause["simple"],
+                    )
+                )
+            db.commit()
+        return retrieval.index_policy_clauses(db, claim)
+
+    # -- claim pack --------------------------------------------------------
+    def create_claim_pack(
+        self, db: Session, claim: Claim, user: User, confirmed: bool = True
+    ) -> ClaimPackVersion:
+        if not confirmed:
+            raise ValueError("Claim pack generation must be confirmed before it starts.")
+        readiness = self.recalculate(db, claim)
+        version = (max([p.version for p in claim.packs], default=0)) + 1
+        output = settings.STORAGE_DIR / "packs" / f"{claim.reference}-v{version}.pdf"
+
+        citations = [
+            {
+                "section": clause.section,
+                "heading": clause.heading,
+                "page": clause.page,
+                "quote": clause.text,
+            }
+            for clause in claim.policy_clauses
+            if clause.section in {"3.1", "4.1", "5.1", "6.1", "7.3", "9.1"}
+        ]
+        build_claim_pack_pdf(
+            claim=claim,
+            readiness=readiness,
+            output_path=Path(output),
+            version=version,
+            generated_by=user.full_name,
+            citations=citations,
+        )
+
+        pack = ClaimPackVersion(
+            claim_id=claim.id,
+            version=version,
+            status="draft",
+            file_path=str(output),
+            readiness_score=float(readiness["score"]),
+            readiness_breakdown={"checks": readiness["checks"]},
+            summary={
+                "missing_documents": [m["label"]["en"] for m in readiness["missing_documents"]],
+                "conflicts": [c["field"] for c in readiness["conflicts"]],
+                "documents": len(claim.documents),
+                "citations": len(citations),
+                "disclaimer": "DRAFT — FOR HUMAN REVIEW — NOT SUBMITTED TO INSURER",
+            },
+            generated_by_id=user.id,
+        )
+        db.add(pack)
+        claim.status = "pack_generated"
+        claim.stage = 5
+        log_event(
+            db, claim, "claim_pack_generated",
+            f"Claim preparation report version {version} generated for human review.",
+            actor=user, message_key="activity.claim_pack_generated",
+            metadata={"version": version, "readiness_score": readiness["score"]},
+        )
+        db.commit()
+        db.refresh(pack)
+        return pack
+
+    # -- view helpers ------------------------------------------------------
+    def claim_overview(self, db: Session, claim: Claim) -> dict:
+        readiness = self.calculate_claim_readiness(db, claim)
+        next_action = derive_next_action(db, claim, readiness)
+        return {"readiness": readiness, "next_action": next_action}
+
+
+orchestrator = SahaaraOrchestrator()

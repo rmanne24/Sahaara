@@ -1,0 +1,44 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+htmlcov/
+.coverage
+
+# Local data and secrets
+backend/.env
+backend/*.db
+backend/*.db-journal
+backend/storage/
+storage/
+mig_test.db
+
+# Node / Vite
+node_modules/
+frontend/dist/
+frontend/node_modules/
+.vite/
+coverage/
+*.local
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Logs
+*.log
+npm-debug.log*
+
+# Agent workspace marker
+.freebuff/
+
+# TypeScript build info
+*.tsbuildinfo
