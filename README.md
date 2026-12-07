@@ -2,7 +2,7 @@
 
 **A voice-first AI-powered health-insurance claim companion for senior citizens and their families.**
 
-Sahaara (सहारा / సహారా, meaning *support*) helps senior citizens in India navigate the often confusing process of preparing a health-insurance reimbursement claim. It transforms hospital documents, policy information, and missing paperwork into one organised, human-reviewable claim folder — one calm step at a time, in the language they are comfortable with.
+Sahaara (सहारा / సహారా, meaning *support*) helps senior citizens in India navigate the often confusing process of preparing a health-insurance reimbursement claim. It transforms hospital documents, policy information, and missing paperwork into one organised, human-reviewable claim folder one calm step at a time, in the language they are comfortable with.
 
 **DRAFT — FOR HUMAN REVIEW — NOT SUBMITTED TO INSURER**
 
