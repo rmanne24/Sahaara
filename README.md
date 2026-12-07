@@ -394,9 +394,6 @@ Sahaara is designed around the principle that the senior claimant remains in con
 - No claim is automatically submitted to an insurer.
 
 Every generated claim pack carries the disclaimer:
-
-**DRAFT — FOR HUMAN REVIEW — NOT SUBMITTED TO INSURER**
-
 Sahaara is not a medical device and does not provide legal, insurance, or financial advice.
 
 ---
