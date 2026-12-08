@@ -1,4 +1,6 @@
 # Render blueprint for the Sahaara API. Static frontend is deployed separately (Vercel).
+# Free plan notes: free web services cannot attach a persistent disk or use a
+# pre-deploy command, so migrations and seeding run at the start of each boot.
 databases:
   - name: sahaara-db
     databaseName: sahaara
@@ -12,8 +14,7 @@ services:
     rootDir: backend
     plan: free
     buildCommand: pip install -r requirements.txt
-    preDeployCommand: python -m app.scripts.bootstrap
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: python -m app.scripts.bootstrap && uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     autoDeploy: true
     envVars:
@@ -25,15 +26,13 @@ services:
         generateValue: true
       - key: APP_ENV
         value: production
+      # Free services have an ephemeral filesystem; uploads survive for the life
+      # of the instance only. The demo data itself lives in Postgres.
       - key: STORAGE_DIR
-        value: /var/data/storage
+        value: /tmp/sahaara-storage
       - key: CORS_ORIGINS
-        sync: false
+        value: "*"
       - key: SIE_API_KEY
         sync: false
       - key: OPENAI_API_KEY
         sync: false
-    disk:
-      name: sahaara-storage
-      mountPath: /var/data
-      sizeGB: 1
