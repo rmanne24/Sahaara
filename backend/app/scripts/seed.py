@@ -407,6 +407,43 @@ def reset_demo(db: Session) -> dict:
     return seed_demo(db)
 
 
+SAMPLE_FILE_FOR_DOCUMENT = {
+    "insurance_policy.pdf": "policy",
+    "discharge_summary.pdf": "discharge_summary",
+    "hospital_bill_1042.pdf": "hospital_bill",
+    "hospital_bill_1043.pdf": "hospital_bill_second",
+    "hospital_bill_1041_photo.jpg": "hospital_bill_unreadable",
+    "prescription.pdf": "prescription",
+    "investigation_report.pdf": "investigation_report",
+    "bank_details.pdf": "bank_details",
+}
+
+
+def restore_missing_documents(db: Session) -> int:
+    """Recreate generated demo files lost with an ephemeral deployment disk.
+
+    Render's free web services lose their local filesystem on every restart.
+    The database rows survive in Postgres, so the known synthetic documents are
+    regenerated in place without touching claims or extraction results.
+    """
+    documents = db.scalars(select(Document).where(Document.is_synthetic.is_(True))).all()
+    missing = [document for document in documents if not Path(document.stored_path).exists()]
+    if not missing:
+        return 0
+
+    samples = generate_all(settings.STORAGE_DIR / "samples")
+    restored = 0
+    for document in missing:
+        sample_key = SAMPLE_FILE_FOR_DOCUMENT.get(document.original_filename)
+        if sample_key is None:
+            continue
+        target = Path(document.stored_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(samples[sample_key].read_bytes())
+        restored += 1
+    return restored
+
+
 def ensure_seeded(db: Session) -> bool:
     if db.scalar(select(User).limit(1)):
         return False

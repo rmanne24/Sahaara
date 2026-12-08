@@ -7,7 +7,7 @@ from sqlalchemy import inspect, text
 
 from app.core.config import BASE_DIR
 from app.db.session import SessionLocal, engine
-from app.scripts.seed import ensure_seeded
+from app.scripts.seed import ensure_seeded, restore_missing_documents
 
 
 def main() -> None:
@@ -26,7 +26,10 @@ def main() -> None:
         command.upgrade(config, "head")
     with SessionLocal() as db:
         seeded = ensure_seeded(db)
+        restored = restore_missing_documents(db)
     print("Database is ready." + (" Demo data seeded." if seeded else ""))
+    if restored:
+        print(f"Restored {restored} generated document file(s) lost with the deployment disk.")
 
 
 if __name__ == "__main__":
