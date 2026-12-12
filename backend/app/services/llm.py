@@ -234,38 +234,92 @@ _GENERIC_HEADING_TOKENS = {
 }
 
 
-def _detect_conflict(clauses: list[dict]) -> bool:
-    """Return True only when different documents contradict on the same benefit/topic."""
-    by_doc = [c for c in clauses if c.get("document_id")]
-    if len({c["document_id"] for c in by_doc}) < 2:
-        return False
-    for i, a in enumerate(by_doc):
-        for b in by_doc[i + 1 :]:
-            if a["document_id"] == b["document_id"]:
+_BENEFIT_SYNONYM_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
+    ("room_rent", (r"\broom\s+rent\b", r"\broom\s+tariff\b", r"\bhospital\s+accommodation\b", r"\bboarding\s+and\s+nursing\b", r"\bbed\s+charges?\b")),
+    ("icu", (r"\bicu\b", r"\bintensive\s+care\b")),
+    ("pre_post_hosp", (r"\bpre[-\s]?hospitali[sz]ation\b", r"\bpost[-\s]?hospitali[sz]ation\b")),
+    ("cataract", (r"\bcataract\b",)),
+    ("waiting_period", (r"\bwaiting\s+period\b", r"\bpre[-\s]?existing\b")),
+    ("ambulance", (r"\bambulance\b",)),
+    ("co_payment", (r"\bco[-\s]?pay(?:ment)?\b",)),
+    ("cosmetic", (r"\bcosmetic\b", r"\baesthetic\b")),
+    ("dental", (r"\bdental\b",)),
+]
+
+_CONDITION_QUALIFIER_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("non_metro", r"\bnon[-\s]?metro\b"),
+    ("metro", r"\bmetro\s+cit(?:y|ies)\b"),
+    ("single_private", r"\bsingle\s+(?:private|ac)\s+room\b"),
+    ("shared_room", r"\bshared\s+room\b"),
+    ("accident", r"\b(?:due\s+to|caused\s+by|for)\s+(?:an\s+)?accident\b"),
+    ("illness", r"\bfor\s+(?:an\s+)?illness\b"),
+    ("senior_plan", r"\bsenior\s+plan\b"),
+)
+
+
+def _benefit_category(clause: dict) -> str | None:
+    heading = (clause.get("heading") or "").lower()
+    text = (clause.get("text") or "").lower()
+    for target in (heading, f"{heading} {text}"):
+        for category, patterns in _BENEFIT_SYNONYM_PATTERNS:
+            if any(re.search(p, target) for p in patterns):
+                return category
+    return None
+
+
+def _conditional_qualifier(clause: dict) -> str | None:
+    combined = f"{clause.get('heading', '')} {clause.get('text', '')}".lower()
+    for label, pattern in _CONDITION_QUALIFIER_PATTERNS:
+        if re.search(pattern, combined):
+            return label
+    return None
+
+
+def _detect_conflict_pairs(clauses: list[dict]) -> list[tuple[dict, dict]]:
+    """Return pairs of clauses that contradict on the same benefit/topic."""
+    pairs: list[tuple[dict, dict]] = []
+    for i, a in enumerate(clauses):
+        for b in clauses[i + 1 :]:
+            if a.get("id") and a.get("id") == b.get("id"):
                 continue
-            a_head = _content_tokens(a.get("heading", "")) - _GENERIC_HEADING_TOKENS
-            b_head = _content_tokens(b.get("heading", "")) - _GENERIC_HEADING_TOKENS
-            # If both headings name distinct benefits with zero overlap, they are not conflicting
-            if a_head and b_head and not (a_head & b_head):
+            cat_a = _benefit_category(a)
+            cat_b = _benefit_category(b)
+            if cat_a and cat_b:
+                if cat_a != cat_b:
+                    continue
+            else:
+                a_head = _content_tokens(a.get("heading", "")) - _GENERIC_HEADING_TOKENS
+                b_head = _content_tokens(b.get("heading", "")) - _GENERIC_HEADING_TOKENS
+                if a_head and b_head and not (a_head & b_head):
+                    continue
+                same_section = bool(a.get("section") and a.get("section") == b.get("section"))
+                same_type = (
+                    a.get("clause_type") not in (None, "general")
+                    and a.get("clause_type") == b.get("clause_type")
+                )
+                a_tokens = _content_tokens(f"{a.get('heading', '')} {a.get('text', '')}") - _GENERIC_HEADING_TOKENS
+                b_tokens = _content_tokens(f"{b.get('heading', '')} {b.get('text', '')}") - _GENERIC_HEADING_TOKENS
+                shared = a_tokens & b_tokens
+                if not (same_section or (same_type and len(shared) >= 2) or (a_head & b_head and len(shared) >= 2)):
+                    continue
+
+            qual_a = _conditional_qualifier(a)
+            qual_b = _conditional_qualifier(b)
+            if qual_a and qual_b and qual_a != qual_b:
                 continue
 
-            same_section = bool(a.get("section") and a.get("section") == b.get("section"))
-            same_type = (
-                a.get("clause_type") not in (None, "general")
-                and a.get("clause_type") == b.get("clause_type")
-            )
-            a_tokens = _content_tokens(f"{a.get('heading', '')} {a.get('text', '')}") - _GENERIC_HEADING_TOKENS
-            b_tokens = _content_tokens(f"{b.get('heading', '')} {b.get('text', '')}") - _GENERIC_HEADING_TOKENS
-            shared = a_tokens & b_tokens
-            if not (same_section or (same_type and len(shared) >= 2) or (a_head & b_head and len(shared) >= 2)):
-                continue
             nums_a = _extract_numbers(a.get("text", ""), strip_refs=True)
             nums_b = _extract_numbers(b.get("text", ""), strip_refs=True)
             if nums_a and nums_b and nums_a != nums_b:
-                return True
+                pairs.append((a, b))
+                continue
             if _has_exclusion_cue(a.get("text", "")) != _has_exclusion_cue(b.get("text", "")):
-                return True
-    return False
+                pairs.append((a, b))
+    return pairs
+
+
+def _detect_conflict(clauses: list[dict]) -> bool:
+    return bool(_detect_conflict_pairs(clauses))
 
 
 def _parse_structured_response(raw: str) -> dict | None:
@@ -490,11 +544,34 @@ def verify_policy_answer(
         return _unverified_result(language, "unacknowledged_conflict")
 
     if status == "conflict":
-        if not _detect_conflict(cited_clauses):
+        cited_conflicts = _detect_conflict_pairs(cited_clauses)
+        if not cited_conflicts:
             return _unverified_result(language, "no_actual_conflict")
-        doc_names = {c.get("document_name") for c in cited_clauses if c.get("document_name")}
-        if len(doc_names) < 2 or not all(name in answer for name in doc_names):
+        conflict_doc_ids = {
+            c.get("document_id")
+            for pair in cited_conflicts
+            for c in pair
+            if c.get("document_id")
+        }
+        doc_names = {
+            c.get("document_name")
+            for pair in cited_conflicts
+            for c in pair
+            if c.get("document_name")
+        }
+        if len(conflict_doc_ids) >= 2:
+            if len(doc_names) < 2 or not all(name in answer for name in doc_names):
+                return _unverified_result(language, "conflict_missing_document_names")
+        elif doc_names and not all(name in answer for name in doc_names):
             return _unverified_result(language, "conflict_missing_document_names")
+
+        # Ensure the conflict answer actually presents the differing numeric terms when numbers differ
+        for ca, cb in cited_conflicts:
+            na = _extract_numbers(ca.get("text", ""), strip_refs=True)
+            nb = _extract_numbers(cb.get("text", ""), strip_refs=True)
+            diff_nums = (na ^ nb)
+            if diff_nums and not diff_nums.issubset(answer_nums):
+                return _unverified_result(language, "conflict_missing_differing_terms")
 
     return {
         "answer": answer,

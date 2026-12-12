@@ -12,7 +12,7 @@ import re
 from sqlalchemy.orm import Session
 
 from app.models import Claim, Document, PolicyClause
-from app.services.policy_content import UNSUPPORTED_TOPICS
+from app.services.policy_content import UNSUPPORTED_TOPICS, UNSUPPORTED_TOPIC_SYNONYMS
 from app.services.sie import sie_client, vector_similarity
 
 STOPWORDS = {
@@ -179,25 +179,30 @@ def _eligible_clauses(claim: Claim) -> tuple[list[PolicyClause], dict[str, Docum
     docs_by_id = {d.id: d for d in (getattr(claim, "documents", None) or [])}
     all_clauses = list(claim.policy_clauses)
 
-    def _is_processed_policy(doc_id: str | None) -> bool:
+    def _is_active_processed_policy(doc_id: str | None) -> bool:
         if doc_id is None:
-            return True
+            return False
         doc = docs_by_id.get(doc_id)
         if doc is None:
-            return True
+            return False
         return doc.doc_type == "policy" and doc.status == "processed"
 
     has_parsed_pdf = any(
-        c.source == "parsed_pdf" and _is_processed_policy(c.document_id)
+        c.source == "parsed_pdf" and _is_active_processed_policy(c.document_id)
         for c in all_clauses
     )
 
     eligible: list[PolicyClause] = []
     for clause in all_clauses:
-        if not _is_processed_policy(clause.document_id):
-            continue
-        if has_parsed_pdf and clause.source == "seed_template":
-            continue
+        if clause.source == "parsed_pdf":
+            # Orphaned parsed-PDF clauses (e.g., document_id=None after deletion) must not be retrieved
+            if not _is_active_processed_policy(clause.document_id):
+                continue
+        else:
+            if has_parsed_pdf:
+                continue
+            if clause.document_id is not None and not _is_active_processed_policy(clause.document_id):
+                continue
         eligible.append(clause)
     return eligible, docs_by_id
 
@@ -210,12 +215,25 @@ def retrieve_policy_clauses(
         return []
     query_tokens = tokenize(query)
     lowered = query.lower()
-    if any(topic in lowered for topic in UNSUPPORTED_TOPICS):
-        # Explicitly unsupported topic: return nothing so the assistant states
-        # that the policy text does not answer this question.
-        topical = [c for c in clauses if any(topic in c.text.lower() for topic in UNSUPPORTED_TOPICS)]
+    matched_topics = [topic for topic in UNSUPPORTED_TOPICS if topic in lowered]
+    matched_synonyms: list[str] = []
+    if matched_topics:
+        for topic in matched_topics:
+            matched_synonyms.extend(UNSUPPORTED_TOPIC_SYNONYMS.get(topic, (topic,)))
+        topical = [
+            c
+            for c in clauses
+            if any(
+                syn in f"{c.heading} {c.keywords} {c.text}".lower()
+                for syn in matched_synonyms
+            )
+        ]
         if not topical:
             return []
+        for syn in matched_synonyms:
+            for tok in tokenize(syn):
+                if tok not in query_tokens:
+                    query_tokens.append(tok)
 
     type_boosts = _detect_clause_type_boosts(query)
     scored: list[dict] = []
@@ -227,10 +245,15 @@ def retrieve_policy_clauses(
 
     for clause in clauses:
         lexical = lexical_score(query_tokens, clause)
+        synonym_bonus = 0.0
+        if matched_synonyms:
+            clause_blob = f"{clause.heading} {clause.keywords} {clause.text}".lower()
+            if any(syn in clause_blob for syn in matched_synonyms):
+                synonym_bonus = 1.2
         semantic = 0.0
         if query_vector and clause.embedding:
             semantic = max(0.0, vector_similarity(query_vector, clause.embedding))
-        base_score = lexical + semantic * 3.0
+        base_score = lexical + synonym_bonus + semantic * 3.0
         if base_score <= 0:
             continue
         intent_boost = type_boosts.get(clause.clause_type, 0.0)
@@ -272,6 +295,7 @@ def retrieve_policy_clauses(
                 "page": clause.page,
                 "simple": clause.simple_explanation,
                 "score": round(entry["score"], 3),
+                "base_score": round(entry["base_score"], 3),
                 "retrieval_method": entry["retrieval_method"],
             }
         )
@@ -301,20 +325,23 @@ def rerank_policy_results(query: str, candidates: list[dict], top_k: int = 3) ->
         )
         if reranked:
             by_id = {c["id"]: c for c in candidates}
-            matched: list[tuple[tuple[int, float, int], dict, float | None]] = []
+            matched: list[tuple[tuple[int, int, float, int], dict, float | None]] = []
             for idx, entry in enumerate(reranked):
                 cid = entry.get("id")
                 if cid not in by_id:
                     continue
+                clause_cand = by_id[cid]
+                base = clause_cand.get("base_score", clause_cand.get("score", 0.0))
+                strong_tier = 0 if (isinstance(base, (int, float)) and base >= 2.0) else 1
                 score = _parse_optional_number(entry.get("score"))
                 rank = _parse_optional_number(entry.get("rank"))
                 if score is not None:
-                    sort_key = (0, -score, idx)
+                    sort_key = (strong_tier, 0, -score, idx)
                 elif rank is not None:
-                    sort_key = (1, rank, idx)
+                    sort_key = (strong_tier, 1, rank, idx)
                 else:
-                    sort_key = (2, 0.0, idx)
-                matched.append((sort_key, by_id[cid], score))
+                    sort_key = (strong_tier, 2, 0.0, idx)
+                matched.append((sort_key, clause_cand, score))
 
             matched.sort(key=lambda item: item[0])
             ordered: list[dict] = []
@@ -361,6 +388,12 @@ def confidence_from(clauses: list[dict]) -> float:
     top = clauses[0]
     base = top.get("rerank_score")
     if base is not None:
-        # cross-encoder logits are unbounded; squash to 0..1
-        return round(1 / (1 + math.exp(-float(base))), 2)
+        # cross-encoder logits are unbounded; numerically stable sigmoid
+        x = float(base)
+        if x >= 0:
+            sig = 1.0 / (1.0 + math.exp(-x))
+        else:
+            exp_x = math.exp(x)
+            sig = exp_x / (1.0 + exp_x)
+        return round(sig, 2)
     return round(min(0.94, 0.55 + top.get("score", 0) / 12), 2)

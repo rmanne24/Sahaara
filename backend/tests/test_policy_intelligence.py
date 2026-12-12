@@ -1899,3 +1899,380 @@ def test_final_answer_and_polarity_and_conflict_edge_cases(monkeypatch):
         assert fb["grounded"] is True
         assert fb["provider"] == "demo_template"
         assert fb["cited_clause_ids"] == ["cl-room"]
+
+
+def test_p1_weak_lexical_cannot_be_promoted_above_strong_stage1_by_sie(monkeypatch):
+    from app.services.retrieval import confidence_from, rerank_policy_results
+
+    candidates = [
+        {"id": "strong-1", "heading": "Room Rent", "text": "Room rent Rs. 5,000", "score": 5.4, "base_score": 4.4},
+        {"id": "strong-2", "heading": "Room Tariff", "text": "Room tariff limit", "score": 3.2, "base_score": 2.4},
+        {"id": "weak-incidental", "heading": "Notice", "text": "Rent notice 48h", "score": 1.0, "base_score": 1.0},
+    ]
+
+    class _PromotingSIE:
+        is_configured = True
+
+        def score(self, _query, _items):
+            return [
+                {"id": "weak-incidental", "score": 3.5},
+                {"id": "strong-2", "score": 2.1},
+                {"id": "strong-1", "score": 0.9},
+            ]
+
+    monkeypatch.setattr("app.services.retrieval.sie_client", _PromotingSIE())
+    reranked, method = rerank_policy_results("room rent limit", candidates)
+    assert method == "sie_rerank"
+    # strong-2 (2.1) beats strong-1 (0.9) among >=2.0 clauses, but weak-incidental (base_score=1.0) cannot reach top
+    assert reranked[0]["id"] == "strong-2"
+    assert reranked[1]["id"] == "strong-1"
+
+    # P6: Confidence numerical stability at extreme logits
+    assert confidence_from([{"rerank_score": -1000.0}]) == 0.0
+    assert confidence_from([{"rerank_score": -750.0}]) == 0.0
+    assert confidence_from([{"rerank_score": 1000.0}]) == 1.0
+    assert confidence_from([{"rerank_score": 0.0}]) == 0.5
+
+
+def test_p2_synonymous_exclusion_retrieval_and_unrelated_rejection():
+    with SessionLocal() as db:
+        senior = db.scalar(select(User).where(User.role == "senior"))
+        claim = Claim(
+            reference="SAH-2026-9931",
+            senior_id=senior.id,
+            title="Synonymous Exclusion Test",
+            status="in_progress",
+            stage=2,
+            language="en",
+            source="guided",
+        )
+        db.add(claim)
+        db.flush()
+        doc = Document(
+            claim_id=claim.id,
+            uploaded_by_id=senior.id,
+            uploaded_by_role="senior",
+            doc_type="policy",
+            original_filename="syn-policy.pdf",
+            stored_path="syn-policy.pdf",
+            mime_type="application/pdf",
+            status="processed",
+            quality="good",
+            is_synthetic=False,
+        )
+        db.add(doc)
+        db.flush()
+
+        excl = PolicyClause(
+            claim_id=claim.id,
+            document_id=doc.id,
+            section="6.1",
+            heading="Exclusions",
+            text="Aesthetic procedures and beauty treatments are excluded under this policy.",
+            page=3,
+            clause_type="exclusion",
+            source="parsed_pdf",
+            keywords="aesthetic procedures excluded",
+            simple_explanation={},
+        )
+        db.add(excl)
+        db.commit()
+        db.refresh(claim)
+
+        from app.services.retrieval import retrieve_policy_clauses
+
+        # Synonymous query ("cosmetic") retrieves "Aesthetic procedures" exclusion
+        syn_res = retrieve_policy_clauses(db, claim, "Is cosmetic surgery covered?")
+        assert len(syn_res) == 1
+        assert syn_res[0]["section"] == "6.1"
+
+        # Absent unsupported topic ("maternity") still returns []
+        assert retrieve_policy_clauses(db, claim, "Is maternity delivery covered?") == []
+
+        # Completely unrelated topic returns []
+        assert retrieve_policy_clauses(db, claim, "Does this cover car repairs?") == []
+
+        db.delete(claim)
+        db.commit()
+
+
+def test_p3_conflict_synonymous_headings_same_doc_and_conditional_limits(monkeypatch):
+    import json
+
+    from app.services.llm import _detect_conflict, generate_policy_answer
+
+    # 1. Synonymous headings ("Room Rent Limit" vs "Hospital Accommodation Cap") -> conflict detected
+    syn_conflict = [
+        {
+            "id": "c-a",
+            "document_id": "doc-a",
+            "document_name": "base.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "Room rent is payable up to Rs. 5,000 per day.",
+        },
+        {
+            "id": "c-b",
+            "document_id": "doc-b",
+            "document_name": "rider.pdf",
+            "clause_type": "limit",
+            "section": "4.2",
+            "heading": "Hospital Accommodation Cap",
+            "page": 2,
+            "text": "Hospital accommodation is payable up to Rs. 8,000 per day.",
+        },
+    ]
+    assert _detect_conflict(syn_conflict) is True
+
+    # Conflict answer that omits differing numbers -> rejected
+    monkeypatch.setattr(
+        "app.services.llm._chat",
+        lambda *_a, **_k: json.dumps(
+            {
+                "status": "conflict",
+                "answer": "base.pdf and rider.pdf both state room rent limit.",
+                "claims": [
+                    {
+                        "statement": "base.pdf sets room rent up to Rs. 5,000 per day.",
+                        "clause_ids": ["c-a"],
+                        "quotes": ["Room rent is payable up to Rs. 5,000 per day."],
+                    },
+                    {
+                        "statement": "rider.pdf sets hospital accommodation up to Rs. 8,000 per day.",
+                        "clause_ids": ["c-b"],
+                        "quotes": ["Hospital accommodation is payable up to Rs. 8,000 per day."],
+                    },
+                ],
+            }
+        ),
+    )
+    missing_terms = generate_policy_answer("room rent", syn_conflict, "en")
+    assert missing_terms["grounded"] is False
+    assert missing_terms["verification_status"] == "conflict_missing_differing_terms"
+
+    # 2. Same-document contradiction -> detected
+    same_doc = [
+        {
+            "id": "c-1",
+            "document_id": "doc-a",
+            "document_name": "base.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "Room rent is payable up to Rs. 5,000 per day.",
+        },
+        {
+            "id": "c-2",
+            "document_id": "doc-a",
+            "document_name": "base.pdf",
+            "clause_type": "limit",
+            "section": "8.4",
+            "heading": "Room Rent Schedule",
+            "page": 8,
+            "text": "Room rent is payable up to Rs. 7,500 per day.",
+        },
+    ]
+    assert _detect_conflict(same_doc) is True
+
+    # 3. Same benefit with different conditional qualifiers -> NOT a conflict
+    conditional = [
+        {
+            "id": "c-m",
+            "document_id": "doc-a",
+            "document_name": "base.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "For metro cities, room rent is payable up to Rs. 7,000 per day.",
+        },
+        {
+            "id": "c-nm",
+            "document_id": "doc-b",
+            "document_name": "rider.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "For non-metro cities, room rent is payable up to Rs. 4,000 per day.",
+        },
+    ]
+    assert _detect_conflict(conditional) is False
+
+
+def test_p4_orphaned_parsed_clauses_excluded_after_deletion(client, senior_headers, new_claim):
+    claim_id = new_claim["id"]
+    pdf_old = _build_pdf_bytes([["3.1 Room Rent", "Old policy room rent Rs. 3,000 per day."]])
+    pdf_new = _build_pdf_bytes([["5.1 Waiting Period", "New policy waiting period 24 months."]])
+
+    up_old = client.post(
+        f"/api/claims/{claim_id}/documents",
+        headers=senior_headers,
+        files={"file": ("old-policy.pdf", pdf_old, "application/pdf")},
+        data={"doc_type": "policy", "process_now": "true"},
+    )
+    old_id = up_old.json()["document"]["id"]
+
+    # Delete old policy -> leaves historical parsed_pdf clause with document_id=None (SET NULL)
+    del_resp = client.delete(f"/api/documents/{old_id}", headers=senior_headers)
+    assert del_resp.status_code == 200
+
+    # Upload new policy
+    up_new = client.post(
+        f"/api/claims/{claim_id}/documents",
+        headers=senior_headers,
+        files={"file": ("new-policy.pdf", pdf_new, "application/pdf")},
+        data={"doc_type": "policy", "process_now": "true"},
+    )
+    assert up_new.status_code == 201
+
+    # Question about old deleted policy's room rent must NOT retrieve orphaned clause
+    ask_old = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "What is the room rent?", "language": "en"},
+    ).json()
+    assert ask_old["grounded"] is False
+    assert ask_old["citations"] == []
+
+    # Question about new policy still works
+    ask_new = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "What is the waiting period?", "language": "en"},
+    ).json()
+    assert ask_new["grounded"] is True
+    assert ask_new["citations"][0]["document_name"] == "new-policy.pdf"
+
+
+def test_p5_guarantee_refusal_activity_metadata_consistent(client, senior_headers, demo_state):
+    from app.models import ActivityEvent, AssistantExchange
+
+    claim_id = demo_state["claim_id"]
+    resp = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "Can you guarantee my claim will be approved?", "language": "en"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["grounded"] is False
+    assert body["refused_guarantee"] is True
+
+    with SessionLocal() as db:
+        ex = db.get(AssistantExchange, body["id"])
+        assert ex is not None
+        assert ex.grounded is False
+
+        ev = db.scalar(
+            select(ActivityEvent)
+            .where(ActivityEvent.claim_id == claim_id, ActivityEvent.event_type == "policy_question")
+            .order_by(ActivityEvent.created_at.desc())
+        )
+        assert ev is not None
+        assert ev.metadata_json["grounded"] is False
+        assert ev.metadata_json["refused_guarantee"] is True
+
+
+def test_p2_synonymous_exclusion_text_only_and_ranking_safety(monkeypatch):
+    with SessionLocal() as db:
+        senior = db.scalar(select(User).where(User.role == "senior"))
+        claim = Claim(
+            reference="SAH-2026-9932",
+            senior_id=senior.id,
+            title="Synonymous Text-Only Exclusion Test",
+            status="in_progress",
+            stage=2,
+            language="en",
+            source="guided",
+        )
+        db.add(claim)
+        db.flush()
+        doc = Document(
+            claim_id=claim.id,
+            uploaded_by_id=senior.id,
+            uploaded_by_role="senior",
+            doc_type="policy",
+            original_filename="syn-text-only.pdf",
+            stored_path="syn-text-only.pdf",
+            mime_type="application/pdf",
+            status="processed",
+            quality="good",
+            is_synthetic=False,
+        )
+        db.add(doc)
+        db.flush()
+
+        # 1. Aesthetic exclusion in clause text ONLY (empty keywords)
+        aes_text_only = PolicyClause(
+            claim_id=claim.id,
+            document_id=doc.id,
+            section="6.1",
+            heading="General Exclusions",
+            text="Aesthetic procedures are excluded.",
+            page=3,
+            clause_type="exclusion",
+            source="parsed_pdf",
+            keywords="",
+            simple_explanation={},
+        )
+        # 2. Unrelated clause containing only generic overlapping word ("surgery")
+        generic_surgery = PolicyClause(
+            claim_id=claim.id,
+            document_id=doc.id,
+            section="2.1",
+            heading="Inpatient Care",
+            text="Standard inpatient surgery is payable.",
+            page=1,
+            clause_type="coverage",
+            source="parsed_pdf",
+            keywords="inpatient",
+            simple_explanation={},
+        )
+        db.add_all([aes_text_only, generic_surgery])
+        db.commit()
+        db.refresh(claim)
+
+        from app.services.retrieval import rerank_policy_results, retrieve_policy_clauses
+
+        # Text-only synonym match retrieves 6.1 and ranks it above generic_surgery (base_score=1.0)
+        res = retrieve_policy_clauses(db, claim, "Is cosmetic surgery covered?")
+        assert len(res) >= 1
+        assert res[0]["section"] == "6.1"
+        assert res[0]["base_score"] >= 2.0
+
+        # Even if SIE gives generic_surgery a higher score, strong_tier keeps 6.1 at ordered[0]
+        class _FakePromoteGenericSIE:
+            is_configured = True
+
+            def encode(self, _texts, is_query=False):  # noqa: ARG002
+                return None
+
+            def score(self, _q, _items):
+                return [
+                    {"id": generic_surgery.id, "score": 4.0},
+                    {"id": aes_text_only.id, "score": 0.5},
+                ]
+
+        monkeypatch.setattr("app.services.retrieval.sie_client", _FakePromoteGenericSIE())
+        reranked, _ = rerank_policy_results("Is cosmetic surgery covered?", res)
+        assert reranked[0]["section"] == "6.1"
+
+        # Exact-topic exclusion also works cleanly
+        aes_text_only.text = "Cosmetic surgery is excluded."
+        db.commit()
+        db.refresh(claim)
+        exact_res = retrieve_policy_clauses(db, claim, "Is cosmetic surgery covered?")
+        assert exact_res[0]["section"] == "6.1"
+
+        # Unrelated claim with only generic word "surgery" and NO cosmetic/aesthetic synonym -> []
+        aes_text_only.text = "Room rent charges are payable up to Rs. 5,000."
+        db.commit()
+        db.refresh(claim)
+        assert retrieve_policy_clauses(db, claim, "Is cosmetic surgery covered?") == []
+
+        db.delete(claim)
+        db.commit()

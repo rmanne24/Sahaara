@@ -227,3 +227,13 @@ UNSUPPORTED_TOPICS = (
     "international",
     "overseas",
 )
+
+UNSUPPORTED_TOPIC_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "maternity": ("maternity", "pregnancy", "childbirth", "obstetric", "delivery"),
+    "pregnancy": ("pregnancy", "maternity", "childbirth", "obstetric", "prenatal"),
+    "newborn": ("newborn", "neonatal", "infant"),
+    "dental implant": ("dental implant", "dental", "orthodontic", "prosthodontic"),
+    "cosmetic": ("cosmetic", "aesthetic", "plastic surgery"),
+    "international": ("international", "overseas", "abroad", "foreign"),
+    "overseas": ("overseas", "international", "abroad", "foreign"),
+}

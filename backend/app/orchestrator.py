@@ -353,7 +353,8 @@ class SahaaraOrchestrator:
             f"Policy question asked: \u201c{question[:140]}\u201d",
             actor=user, message_key="activity.policy_question",
             metadata={
-                "grounded": result["grounded"],
+                "grounded": grounded,
+                "refused_guarantee": bool(result.get("refused_guarantee")),
                 "citations": [c["section"] for c in citations],
             },
         )
