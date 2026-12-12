@@ -2,7 +2,11 @@
  * Typed API client. The base URL is empty in development so Vite's proxy handles
  * /api, and set to the deployed backend origin with VITE_API_URL in production.
  */
-export const API_BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? ''
+export function resolveApiBase(raw?: string): string {
+  return (raw ?? '').trim().replace(/\/+$/, '')
+}
+
+export const API_BASE = resolveApiBase(import.meta.env.VITE_API_URL as string | undefined)
 
 export type Lang = 'en' | 'te' | 'hi'
 

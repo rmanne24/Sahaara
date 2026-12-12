@@ -30,8 +30,9 @@ services:
       # of the instance only. The demo data itself lives in Postgres.
       - key: STORAGE_DIR
         value: /tmp/sahaara-storage
+      # Set to your deployed frontend origin(s), comma-separated (e.g. https://sahaara.vercel.app)
       - key: CORS_ORIGINS
-        value: "*"
+        sync: false
       - key: GOOGLE_CLIENT_ID
         sync: false
       - key: SIE_API_KEY

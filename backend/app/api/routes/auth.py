@@ -106,7 +106,7 @@ def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)) -> 
             seed_personal_claim(db, user)
         except Exception:  # noqa: BLE001
             # The account still works; the senior can start a claim from onboarding.
-            logger.exception("Could not prepare a starter claim for %s", user.email)
+            logger.exception("Could not prepare a starter claim for user %s", user.id)
             db.rollback()
 
     token, expires_at = create_access_token(user)

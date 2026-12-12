@@ -94,6 +94,7 @@ class SIEClient:
                 timeout=settings.SIE_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
+            self.last_error = None
             content_type = response.headers.get("content-type", "")
             if "application/json" in content_type:
                 return response.json()
@@ -187,6 +188,7 @@ class SIEClient:
                 timeout=settings.SIE_TIMEOUT_SECONDS * 3,
             )
             response.raise_for_status()
+            self.last_error = None
             return response.json()
         except Exception as exc:  # noqa: BLE001
             self.last_error = f"{type(exc).__name__}: {exc}"

@@ -1,30 +1,44 @@
+import { Suspense, lazy } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
-import Landing from '@/pages/Landing'
-import Login from '@/pages/Login'
-import DemoGuide from '@/pages/DemoGuide'
-import Onboarding from '@/pages/Onboarding'
-import SeniorHome from '@/pages/SeniorHome'
-import ClaimOverview from '@/pages/ClaimOverview'
-import ClaimCreate from '@/pages/ClaimCreate'
-import Documents from '@/pages/Documents'
-import DocumentReview from '@/pages/DocumentReview'
-import Assistant from '@/pages/Assistant'
-import Family from '@/pages/Family'
-import Activity from '@/pages/Activity'
-import ClaimPackPage from '@/pages/ClaimPack'
-import CaregiverOverview from '@/pages/CaregiverOverview'
-import CaregiverClaim from '@/pages/CaregiverClaim'
-import CaregiverDocuments from '@/pages/CaregiverDocuments'
-import CaregiverPermissions from '@/pages/CaregiverPermissions'
-import CaregiverClaims from '@/pages/CaregiverClaims'
-import CaregiverActivity from '@/pages/CaregiverActivity'
-import NotFound from '@/pages/NotFound'
 import { RequireAuth } from '@/components/RequireAuth'
 import { CaregiverShell, SeniorShell } from '@/components/AppShell'
+import { LoadingBlock } from '@/components/ui/misc'
+import { useI18n } from '@/lib/i18n'
+
+const Landing = lazy(() => import('@/pages/Landing'))
+const Login = lazy(() => import('@/pages/Login'))
+const DemoGuide = lazy(() => import('@/pages/DemoGuide'))
+const Onboarding = lazy(() => import('@/pages/Onboarding'))
+const SeniorHome = lazy(() => import('@/pages/SeniorHome'))
+const ClaimOverview = lazy(() => import('@/pages/ClaimOverview'))
+const ClaimCreate = lazy(() => import('@/pages/ClaimCreate'))
+const Documents = lazy(() => import('@/pages/Documents'))
+const DocumentReview = lazy(() => import('@/pages/DocumentReview'))
+const Assistant = lazy(() => import('@/pages/Assistant'))
+const Family = lazy(() => import('@/pages/Family'))
+const Activity = lazy(() => import('@/pages/Activity'))
+const ClaimPackPage = lazy(() => import('@/pages/ClaimPack'))
+const CaregiverOverview = lazy(() => import('@/pages/CaregiverOverview'))
+const CaregiverClaim = lazy(() => import('@/pages/CaregiverClaim'))
+const CaregiverDocuments = lazy(() => import('@/pages/CaregiverDocuments'))
+const CaregiverPermissions = lazy(() => import('@/pages/CaregiverPermissions'))
+const CaregiverClaims = lazy(() => import('@/pages/CaregiverClaims'))
+const CaregiverActivity = lazy(() => import('@/pages/CaregiverActivity'))
+const NotFound = lazy(() => import('@/pages/NotFound'))
+
+function PageLoader() {
+  const { t } = useI18n()
+  return (
+    <div className="mx-auto max-w-xl px-4 py-24">
+      <LoadingBlock label={t('common.loading')} />
+    </div>
+  )
+}
 
 export default function App() {
   return (
-    <Routes>
+    <Suspense fallback={<PageLoader />}>
+      <Routes>
       <Route path="/" element={<Landing />} />
       <Route path="/login" element={<Login />} />
       <Route path="/demo" element={<DemoGuide />} />
@@ -76,6 +90,7 @@ export default function App() {
       </Route>
 
       <Route path="*" element={<NotFound />} />
-    </Routes>
+      </Routes>
+    </Suspense>
   )
 }
