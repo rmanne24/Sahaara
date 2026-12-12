@@ -65,10 +65,11 @@ def auth_providers() -> dict:
     The frontend reads this before loading Google Identity Services, so the
     Google button only appears when the server actually has a client id.
     """
+    client_id = (settings.GOOGLE_CLIENT_ID or "").strip() or None
     return {
         "google": {
-            "enabled": bool(settings.GOOGLE_CLIENT_ID),
-            "client_id": settings.GOOGLE_CLIENT_ID or None,
+            "enabled": bool(client_id),
+            "client_id": client_id,
         },
         "demo": {"enabled": True},
     }

@@ -32,6 +32,8 @@ services:
         value: /tmp/sahaara-storage
       - key: CORS_ORIGINS
         value: "*"
+      - key: GOOGLE_CLIENT_ID
+        sync: false
       - key: SIE_API_KEY
         sync: false
       - key: OPENAI_API_KEY

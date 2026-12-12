@@ -28,8 +28,19 @@ function loadGoogleScript(): Promise<void> {
   scriptPromise = new Promise((resolve, reject) => {
     const existing = document.querySelector<HTMLScriptElement>('script[data-sahaara-google]')
     if (existing) {
-      existing.addEventListener('load', () => resolve())
-      existing.addEventListener('error', () => reject(new Error('Google sign-in could not load.')))
+      if (existing.dataset.loaded === 'true' && window.google?.accounts?.id) {
+        resolve()
+        return
+      }
+      existing.addEventListener('load', () => resolve(), { once: true })
+      existing.addEventListener(
+        'error',
+        () => {
+          scriptPromise = null
+          reject(new Error('Google sign-in could not load.'))
+        },
+        { once: true },
+      )
       return
     }
     const script = document.createElement('script')
@@ -37,11 +48,22 @@ function loadGoogleScript(): Promise<void> {
     script.async = true
     script.defer = true
     script.dataset.sahaaraGoogle = 'true'
-    script.addEventListener('load', () => resolve())
-    script.addEventListener('error', () => {
-      scriptPromise = null
-      reject(new Error('Google sign-in could not load.'))
-    })
+    script.addEventListener(
+      'load',
+      () => {
+        script.dataset.loaded = 'true'
+        resolve()
+      },
+      { once: true },
+    )
+    script.addEventListener(
+      'error',
+      () => {
+        scriptPromise = null
+        reject(new Error('Google sign-in could not load.'))
+      },
+      { once: true },
+    )
     document.head.appendChild(script)
   })
   return scriptPromise
@@ -57,9 +79,19 @@ export function GoogleSignIn({ onError }: { onError?: (message: string) => void 
   const { loginWithGoogle } = useAuth()
   const navigate = useNavigate()
   const holder = useRef<HTMLDivElement | null>(null)
+  const onErrorRef = useRef(onError)
+  const tRef = useRef(t)
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle')
 
-  const { data, isLoading } = useQuery({
+  useEffect(() => {
+    onErrorRef.current = onError
+  }, [onError])
+
+  useEffect(() => {
+    tRef.current = t
+  }, [t])
+
+  const { data, isLoading, isError } = useQuery({
     queryKey: ['auth-providers'],
     queryFn: () => api.authProviders(),
     staleTime: 5 * 60 * 1000,
@@ -75,13 +107,19 @@ export function GoogleSignIn({ onError }: { onError?: (message: string) => void 
 
     void loadGoogleScript()
       .then(() => {
-        if (cancelled || !holder.current || !window.google?.accounts?.id) return
+        if (cancelled || !holder.current || !window.google?.accounts?.id) {
+          if (!cancelled && !window.google?.accounts?.id) {
+            setStatus('failed')
+            onErrorRef.current?.(tRef.current('auth.googleFailed'))
+          }
+          return
+        }
         window.google.accounts.id.initialize({
           client_id: clientId,
           ux_mode: 'popup',
           callback: async (response: GoogleCredentialResponse) => {
             if (!response.credential) {
-              onError?.(t('auth.googleFailed'))
+              onErrorRef.current?.(tRef.current('auth.googleFailed'))
               return
             }
             try {
@@ -91,10 +129,13 @@ export function GoogleSignIn({ onError }: { onError?: (message: string) => void 
                 { replace: true },
               )
             } catch (error) {
-              onError?.(error instanceof Error ? error.message : t('auth.googleFailed'))
+              onErrorRef.current?.(
+                error instanceof Error ? error.message : tRef.current('auth.googleFailed'),
+              )
             }
           },
         })
+        holder.current.innerHTML = ''
         window.google.accounts.id.renderButton(holder.current, {
           type: 'standard',
           theme: 'outline',
@@ -102,22 +143,22 @@ export function GoogleSignIn({ onError }: { onError?: (message: string) => void 
           shape: 'pill',
           text: 'signin_with',
           logo_alignment: 'left',
-          width: 320,
+          width: Math.min(320, holder.current.clientWidth || 320),
         })
         setStatus('ready')
       })
       .catch((error: Error) => {
         if (cancelled) return
         setStatus('failed')
-        onError?.(error.message)
+        onErrorRef.current?.(error.message)
       })
 
     return () => {
       cancelled = true
     }
-  }, [clientId, enabled, loginWithGoogle, navigate, onError, t])
+  }, [clientId, enabled, loginWithGoogle, navigate])
 
-  if (isLoading || (enabled && (status === 'idle' || status === 'loading'))) {
+  if (isLoading) {
     return (
       <p className="text-center text-sm text-muted" role="status">
         {t('auth.googleLoading')}
@@ -125,7 +166,7 @@ export function GoogleSignIn({ onError }: { onError?: (message: string) => void 
     )
   }
 
-  if (!enabled) {
+  if (isError || !enabled) {
     return (
       <div className="rounded-2xl border border-dashed border-line bg-white px-5 py-4 text-center">
         <p className="text-sm font-semibold text-deep">{t('auth.googleTitle')}</p>
@@ -136,6 +177,11 @@ export function GoogleSignIn({ onError }: { onError?: (message: string) => void 
 
   return (
     <div className="flex flex-col items-center gap-2">
+      {(status === 'idle' || status === 'loading') && (
+        <p className="text-center text-sm text-muted" role="status">
+          {t('auth.googleLoading')}
+        </p>
+      )}
       <div ref={holder} className="flex min-h-11 justify-center" />
       {status === 'failed' && (
         <p className="text-xs text-muted">{t('auth.googleUnavailable')}</p>
