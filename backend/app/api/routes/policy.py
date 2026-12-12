@@ -63,9 +63,12 @@ def policy_clauses(
         "clauses": [
             {
                 "id": c.id,
+                "document_id": c.document_id,
                 "section": c.section,
                 "heading": c.heading,
                 "page": c.page,
+                "clause_type": c.clause_type,
+                "source": c.source,
                 "text": c.text,
                 "simple": c.simple_explanation,
             }

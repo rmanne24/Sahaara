@@ -4,12 +4,13 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.security import get_current_user
 from app.db.session import get_db
-from app.models import Claim, Document, User
+from app.models import Claim, Document, ExtractedField, PolicyClause, User
 from app.orchestrator import orchestrator
 from app.serializers import document_dict
 from app.services.activity import log_event
@@ -40,6 +41,18 @@ async def upload_document(
     except UploadValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    old: Document | None = None
+    if replace_document_id:
+        if not process_now:
+            raise HTTPException(
+                status_code=400,
+                detail="Replacement documents must be processed immediately.",
+            )
+        candidate = db.get(Document, replace_document_id)
+        if candidate and candidate.claim_id != claim.id:
+            raise HTTPException(status_code=403, detail="Cannot replace a document from another claim.")
+        old = candidate
+
     path = save_upload(claim.id, content, extension)
     document = Document(
         claim_id=claim.id,
@@ -67,21 +80,42 @@ async def upload_document(
         },
     )
 
-    if replace_document_id:
-        old = db.get(Document, replace_document_id)
-        if old and old.claim_id == claim.id and old.id != document.id:
-            delete_stored_file(old.stored_path)
-            db.delete(old)
-            log_event(
-                db, claim, "document_replaced",
-                f"An earlier copy of {old.original_filename} was replaced.",
-                actor=user, message_key="activity.document_replaced",
-                metadata={"replaced_document_id": replace_document_id},
-            )
-
     db.commit()
+    replaced = False
     if process_now:
-        orchestrator.process_document(db, claim, document, user)
+        try:
+            orchestrator.process_document(db, claim, document, user)
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            db.execute(delete(ExtractedField).where(ExtractedField.document_id == document.id))
+            failed_doc = db.get(Document, document.id)
+            if failed_doc:
+                failed_doc.status = "failed"
+                failed_doc.processing_message = "Document processing failed; existing document was preserved."
+                db.commit()
+            raise HTTPException(
+                status_code=500,
+                detail="Document processing failed; existing document was preserved.",
+            ) from exc
+
+    db.refresh(document)
+    if old and old.id != document.id and document.status == "processed" and document.quality != "unreadable":
+        db.execute(
+            delete(PolicyClause).where(
+                PolicyClause.claim_id == claim.id,
+                PolicyClause.document_id == old.id,
+            )
+        )
+        delete_stored_file(old.stored_path)
+        db.delete(old)
+        log_event(
+            db, claim, "document_replaced",
+            f"An earlier copy of {old.original_filename} was replaced.",
+            actor=user, message_key="activity.document_replaced",
+            metadata={"replaced_document_id": replace_document_id},
+        )
+        replaced = True
+
     orchestrator.recalculate(db, claim)
     db.commit()
     db.refresh(document)
@@ -91,6 +125,7 @@ async def upload_document(
 
     return {
         "document": document_dict(document),
+        "replaced": replaced,
         "claim": {
             "id": claim.id,
             "status": claim.status,

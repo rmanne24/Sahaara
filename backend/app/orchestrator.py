@@ -10,7 +10,7 @@ import logging
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -35,6 +35,7 @@ from app.services.next_action import derive_next_action
 from app.services.ocr import extract_text
 from app.services.pdf import build_claim_pack_pdf
 from app.services.policy_content import POLICY_CLAUSES
+from app.services.policy_parser import parse_policy_pages
 from app.services.sie import sie_client
 
 logger = logging.getLogger("sahaara.orchestrator")
@@ -246,13 +247,32 @@ class SahaaraOrchestrator:
             document.doc_type = doc_type
 
         fields = self.extract_claim_information(db, claim, document, ocr.text, ocr.pages)
-        document.status = "processed"
-        db.commit()
+        db.flush()
 
-        if document.doc_type == "policy" and not claim.policy_clauses:
-            # Index the policy wording so clause questions can be answered with
-            # citations instead of generic advice.
-            self.index_policy(db, claim)
+        if document.doc_type == "policy":
+            if document.is_synthetic:
+                if not claim.policy_clauses:
+                    self.index_policy(db, claim, document_id=document.id)
+            else:
+                index_result = self.index_policy_document(db, claim, document, pages=ocr.pages)
+                if not index_result["has_meaningful_content"]:
+                    db.execute(delete(ExtractedField).where(ExtractedField.document_id == document.id))
+                    document.status = "failed"
+                    document.processing_message = index_result["reason"]
+                    log_event(
+                        db, claim, "document_unreadable",
+                        f"{document.original_filename} did not contain readable policy clauses.",
+                        actor=actor, actor_type="ai" if actor is None else None,
+                        actor_name="Sahaara" if actor is None else None,
+                        message_key="activity.document_unreadable",
+                        metadata={"document_id": document.id, "reason": index_result["reason"]},
+                    )
+                    db.commit()
+                    db.expire(claim, ["extracted_fields"])
+                    self.recalculate(db, claim)
+                    return document
+
+        document.status = "processed"
 
         actor_name = actor.full_name if actor else "Sahaara"
         log_event(
@@ -407,22 +427,107 @@ class SahaaraOrchestrator:
         db.commit()
 
     # -- policy indexing ---------------------------------------------------
-    def index_policy(self, db: Session, claim: Claim) -> dict:
+    def index_policy(
+        self, db: Session, claim: Claim, *, document_id: str | None = None
+    ) -> dict:
         if not claim.policy_clauses:
             for clause in POLICY_CLAUSES:
                 db.add(
                     PolicyClause(
                         claim_id=claim.id,
+                        document_id=document_id,
                         section=clause["section"],
                         heading=clause["heading"],
                         text=clause["text"],
                         page=clause["page"],
+                        clause_type="general",
+                        source="seed_template",
                         keywords=clause["keywords"],
                         simple_explanation=clause["simple"],
                     )
                 )
             db.commit()
         return retrieval.index_policy_clauses(db, claim)
+
+    def index_policy_document(
+        self,
+        db: Session,
+        claim: Claim,
+        document: Document,
+        *,
+        pages: list[str] | None = None,
+    ) -> dict:
+        """Parse and index an uploaded policy PDF, scoped to document.id."""
+        ocr_pages = pages if pages is not None else ([document.text_content] if document.text_content else [])
+        parsed = parse_policy_pages(ocr_pages, fallback_text=document.text_content or "")
+        if not parsed.has_meaningful_content:
+            return {
+                "clauses": 0,
+                "has_meaningful_content": False,
+                "reason": parsed.reason,
+                "semantic_index": False,
+                "mode": "unindexed",
+            }
+
+        existing_rows = list(
+            db.scalars(
+                select(PolicyClause).where(
+                    PolicyClause.claim_id == claim.id,
+                    PolicyClause.document_id == document.id,
+                )
+            )
+        )
+        existing_by_key = {(row.section, row.heading, row.page): row for row in existing_rows}
+        matched_ids: set[str] = set()
+
+        for item in parsed.clauses:
+            key = (item.section, item.heading, item.page)
+            existing = existing_by_key.get(key)
+            if existing is not None:
+                matched_ids.add(existing.id)
+                if existing.text != item.text:
+                    existing.text = item.text
+                    existing.embedding = None  # Invalidate stale embedding on text change
+                existing.clause_type = item.clause_type
+                existing.keywords = item.keywords
+                existing.source = "parsed_pdf"
+            else:
+                db.add(
+                    PolicyClause(
+                        claim_id=claim.id,
+                        document_id=document.id,
+                        section=item.section,
+                        heading=item.heading,
+                        text=item.text,
+                        page=item.page,
+                        clause_type=item.clause_type,
+                        source="parsed_pdf",
+                        keywords=item.keywords,
+                        simple_explanation={},
+                    )
+                )
+
+        for stale in existing_rows:
+            if stale.id not in matched_ids:
+                db.delete(stale)
+
+        db.flush()
+        db.expire(claim, ["policy_clauses"])
+        try:
+            index_meta = retrieval.index_policy_clauses(db, claim)
+        except Exception:
+            db.rollback()
+            db.execute(
+                delete(PolicyClause).where(
+                    PolicyClause.claim_id == claim.id,
+                    PolicyClause.document_id == document.id,
+                )
+            )
+            db.commit()
+            db.expire(claim, ["policy_clauses"])
+            raise
+        db.commit()
+        return {"has_meaningful_content": True, "reason": None, **index_meta}
 
     # -- claim pack --------------------------------------------------------
     def create_claim_pack(

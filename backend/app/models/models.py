@@ -163,10 +163,17 @@ class PolicyClause(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     claim_id: Mapped[str] = mapped_column(ForeignKey("claims.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[str | None] = mapped_column(
+        ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     section: Mapped[str] = mapped_column(String(30))
     heading: Mapped[str] = mapped_column(String(200))
     text: Mapped[str] = mapped_column(Text)
     page: Mapped[int] = mapped_column(Integer, default=1)
+    clause_type: Mapped[str] = mapped_column(String(30), default="general")
+    # coverage | exclusion | waiting_period | limit | documents_required | condition | general
+    source: Mapped[str] = mapped_column(String(24), default="seed_template")
+    # parsed_pdf | seed_template
     keywords: Mapped[str] = mapped_column(String(400), default="")
     simple_explanation: Mapped[dict] = mapped_column(JSON, default=dict)
     embedding: Mapped[list | None] = mapped_column(JSON, nullable=True)
