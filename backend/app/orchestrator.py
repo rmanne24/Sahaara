@@ -324,12 +324,30 @@ class SahaaraOrchestrator:
         has_policy = any(d.doc_type == "policy" and d.status == "processed" for d in claim.documents)
         candidates = self.retrieve_policy_clauses(db, claim, question) if has_policy else []
         reranked, rerank_method = self.rerank_policy_results(question, candidates)
-        result = self.generate_simple_explanation(question, reranked, language, has_policy)
+        effective_clauses = list(reranked)
+        if candidates and reranked:
+            strong_candidates = [
+                c for c in candidates if c.get("base_score", c.get("score", 0.0)) >= 2.0
+            ]
+            conflict_pairs = llm._detect_conflict_pairs(strong_candidates)
+            reranked_ids = {c["id"] for c in reranked if c.get("id")}
+            extra_ids = {
+                c["id"]
+                for a, b in conflict_pairs
+                if (a.get("id") in reranked_ids or b.get("id") in reranked_ids)
+                for c in (a, b)
+                if c.get("id") and c["id"] not in reranked_ids
+            }
+            for c in strong_candidates:
+                if c.get("id") in extra_ids:
+                    effective_clauses.append(c)
+
+        result = self.generate_simple_explanation(question, effective_clauses, language, has_policy)
         grounded = bool(result["grounded"]) and not result.get("refused_guarantee")
         cited_ids = result.get("cited_clause_ids")
         if isinstance(cited_ids, list):
             id_set = set(cited_ids)
-            cited_clauses = [c for c in reranked if c["id"] in id_set]
+            cited_clauses = [c for c in effective_clauses if c["id"] in id_set]
         elif result.get("provider") == "demo_template":
             cited_clauses = reranked[:1]
         else:

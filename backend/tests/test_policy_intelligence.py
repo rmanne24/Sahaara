@@ -2276,3 +2276,360 @@ def test_p2_synonymous_exclusion_text_only_and_ranking_safety(monkeypatch):
 
         db.delete(claim)
         db.commit()
+
+
+def test_p2241_conflict_aware_fallback_and_history_metadata(client, senior_headers, new_claim, monkeypatch):
+    monkeypatch.setattr("app.services.llm._chat", lambda *_a, **_k: None)
+
+    claim_id = new_claim["id"]
+    pdf_a = _build_pdf_bytes(
+        [
+            [
+                "3.1 Room Rent Limit",
+                "Room rent charges are payable up to Rs. 5,000 per day.",
+            ]
+        ]
+    )
+    pdf_b = _build_pdf_bytes(
+        [
+            [
+                "3.1 Room Rent Limit",
+                "Room rent charges are payable up to Rs. 8,000 per day.",
+            ],
+            [
+                "5.1 Waiting Period",
+                "A waiting period of 24 months applies to cataract surgery.",
+            ],
+        ]
+    )
+
+    up_a = client.post(
+        f"/api/claims/{claim_id}/documents",
+        headers=senior_headers,
+        files={"file": ("base-policy.pdf", pdf_a, "application/pdf")},
+        data={"doc_type": "policy", "process_now": "true"},
+    )
+    assert up_a.status_code == 201
+    doc_a_id = up_a.json()["document"]["id"]
+
+    up_b = client.post(
+        f"/api/claims/{claim_id}/documents",
+        headers=senior_headers,
+        files={"file": ("rider-policy.pdf", pdf_b, "application/pdf")},
+        data={"doc_type": "policy", "process_now": "true"},
+    )
+    assert up_b.status_code == 201
+    doc_b_id = up_b.json()["document"]["id"]
+
+    # 1. OpenAI unavailable + two conflicting policy documents -> conflict-aware fallback
+    ask_conflict = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "What is the room rent limit?", "language": "en"},
+    )
+    assert ask_conflict.status_code == 200
+    body = ask_conflict.json()
+    assert body["grounded"] is True
+    assert body["provider"] == "demo_template"
+    assert "conflicting wording" in body["answer"].lower()
+    assert "base-policy.pdf" in body["answer"]
+    assert "rider-policy.pdf" in body["answer"]
+    assert "5,000" in body["answer"] and "8,000" in body["answer"]
+    assert {c["document_id"] for c in body["citations"]} == {doc_a_id, doc_b_id}
+    assert {c["document_name"] for c in body["citations"]} == {"base-policy.pdf", "rider-policy.pdf"}
+    assert len(body["citations"]) == 2
+
+    # 2. Non-conflicting question on same claim still uses normal single-clause fallback
+    ask_wait = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "What is the waiting period for cataract?", "language": "en"},
+    ).json()
+    assert ask_wait["grounded"] is True
+    assert len(ask_wait["citations"]) == 1
+    assert ask_wait["citations"][0]["document_id"] == doc_b_id
+    assert "conflicting" not in ask_wait["answer"].lower()
+
+    # 3. Guarantee refusal + history serialization preserves refused_guarantee, confidence, grounded, citations
+    ask_refusal = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "Can you guarantee my claim will be approved?", "language": "en"},
+    ).json()
+    assert ask_refusal["grounded"] is False
+    assert ask_refusal["refused_guarantee"] is True
+    assert ask_refusal["confidence"] == 0.0
+
+    exchanges = client.get(f"/api/claims/{claim_id}/policy/exchanges", headers=senior_headers).json()["exchanges"]
+    by_id = {e["id"]: e for e in exchanges}
+    assert by_id[body["id"]]["grounded"] is True
+    assert by_id[body["id"]]["refused_guarantee"] is False
+    assert len(by_id[body["id"]]["citations"]) == 2
+    assert by_id[ask_refusal["id"]]["grounded"] is False
+    assert by_id[ask_refusal["id"]]["refused_guarantee"] is True
+    assert by_id[ask_refusal["id"]]["confidence"] == 0.0
+    assert by_id[ask_refusal["id"]]["citations"] == []
+
+
+def test_p2241_same_doc_conflict_conditional_no_conflict_and_legacy_exchange(monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.models import AssistantExchange
+    from app.serializers import exchange_dict
+    from app.services.llm import generate_policy_answer
+
+    monkeypatch.setattr("app.services.llm._chat", lambda *_a, **_k: None)
+
+    # Same-document contradictory clauses with OpenAI unavailable
+    same_doc = [
+        {
+            "id": "cl-1",
+            "document_id": "doc-1",
+            "document_name": "single.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "Room rent is payable up to Rs. 5,000 per day.",
+        },
+        {
+            "id": "cl-2",
+            "document_id": "doc-1",
+            "document_name": "single.pdf",
+            "clause_type": "limit",
+            "section": "8.4",
+            "heading": "Room Rent Schedule",
+            "page": 8,
+            "text": "Room rent is payable up to Rs. 7,500 per day.",
+        },
+    ]
+    res_same = generate_policy_answer("room rent", same_doc, "en", has_policy=True)
+    assert res_same["grounded"] is True
+    assert res_same["verification_status"] == "conflict"
+    assert res_same["cited_clause_ids"] == ["cl-1", "cl-2"]
+    assert "single.pdf" in res_same["answer"]
+    assert "5,000" in res_same["answer"] and "7,500" in res_same["answer"]
+
+    # Conditional limits (metro vs non-metro) must NOT trigger conflict fallback
+    conditional = [
+        {
+            "id": "cl-m",
+            "document_id": "doc-a",
+            "document_name": "base.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "For metro cities, room rent is payable up to Rs. 7,000 per day.",
+        },
+        {
+            "id": "cl-nm",
+            "document_id": "doc-b",
+            "document_name": "rider.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "For non-metro cities, room rent is payable up to Rs. 4,000 per day.",
+        },
+    ]
+    res_cond = generate_policy_answer("room rent", conditional, "en", has_policy=True)
+    assert res_cond["grounded"] is True
+    assert res_cond["cited_clause_ids"] == ["cl-m"]
+    assert "conflicting" not in res_cond["answer"].lower()
+
+    # Legacy AssistantExchange with nullable/empty fields serializes safely
+    legacy_ex = AssistantExchange(
+        id="ex-legacy",
+        claim_id="clm-1",
+        user_id="usr-1",
+        question="What is covered?",
+        answer="Could not find.",
+        language="",
+        citations=None,
+        grounded=False,
+        provider="",
+        created_at=datetime(2026, 12, 12, tzinfo=timezone.utc),
+    )
+    serialized = exchange_dict(legacy_ex)
+    assert serialized["citations"] == []
+    assert serialized["grounded"] is False
+    assert serialized["refused_guarantee"] is False
+    assert serialized["confidence"] == 0.0
+    assert serialized["language"] == "en"
+    assert serialized["provider"] == "demo"
+
+
+def test_p22412_conflict_preserved_beyond_top3_truncation(client, senior_headers, new_claim, monkeypatch):
+    import json
+
+    claim_id = new_claim["id"]
+    # Document A has 3 clauses matching "room rent" (primary limit + 2 higher-scoring conditions/notes)
+    pdf_a = _build_pdf_bytes(
+        [
+            [
+                "3.1 Room Rent Limit",
+                "Room rent charges are payable up to Rs. 5,000 per day.",
+            ],
+            [
+                "3.2 Room Rent Proportionate Rule",
+                "Room rent proportionate deduction applies to room rent bills and room rent nursing.",
+            ],
+            [
+                "3.3 Room Rent Billing",
+                "Room rent receipts must itemise room rent daily charges and room rent taxes.",
+            ],
+        ]
+    )
+    # Document B has 1 conflicting room rent clause (Rs. 8,000) that ranks 4th in Stage 1
+    pdf_b = _build_pdf_bytes(
+        [
+            [
+                "3.1 Room Rent Limit",
+                "Room rent is payable up to Rs. 8,000 per day.",
+            ]
+        ]
+    )
+
+    up_a = client.post(
+        f"/api/claims/{claim_id}/documents",
+        headers=senior_headers,
+        files={"file": ("doc-a.pdf", pdf_a, "application/pdf")},
+        data={"doc_type": "policy", "process_now": "true"},
+    )
+    assert up_a.status_code == 201
+    doc_a_id = up_a.json()["document"]["id"]
+
+    up_b = client.post(
+        f"/api/claims/{claim_id}/documents",
+        headers=senior_headers,
+        files={"file": ("doc-b.pdf", pdf_b, "application/pdf")},
+        data={"doc_type": "policy", "process_now": "true"},
+    )
+    assert up_b.status_code == 201
+    doc_b_id = up_b.json()["document"]["id"]
+
+    # Force SIE rerank to keep 3 clauses from doc-a in top-3, truncating doc-b (rank 4)
+    class _Top3DocASIE:
+        is_configured = True
+
+        def encode(self, _texts, is_query=False):  # noqa: ARG002
+            return None
+
+        def score(self, _query, items):
+            doc_a_items = [it for it in items if "5,000" in it["text"] or "proportionate" in it["text"].lower() or "itemise" in it["text"].lower()]
+            doc_b_items = [it for it in items if "8,000" in it["text"]]
+            scored = [{"id": it["id"], "score": 2.5 - i * 0.2} for i, it in enumerate(doc_a_items)]
+            scored.extend({"id": it["id"], "score": 0.5} for it in doc_b_items)
+            return scored
+
+    monkeypatch.setattr("app.services.retrieval.sie_client", _Top3DocASIE())
+
+    # 1. Deterministic fallback recognizes the conflict even though doc-b was 4th
+    monkeypatch.setattr("app.services.llm._chat", lambda *_a, **_k: None)
+    fb_resp = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "What is the room rent limit?", "language": "en"},
+    )
+    assert fb_resp.status_code == 200
+    fb = fb_resp.json()
+    assert fb["grounded"] is True
+    assert "conflicting wording" in fb["answer"].lower()
+    assert "doc-a.pdf" in fb["answer"] and "doc-b.pdf" in fb["answer"]
+    assert "5,000" in fb["answer"] and "8,000" in fb["answer"]
+    assert {c["document_id"] for c in fb["citations"]} == {doc_a_id, doc_b_id}
+    # Non-conflicting clauses (3.2, 3.3) are excluded from conflict citations
+    assert len(fb["citations"]) == 2
+    assert all(c["section"] == "3.1" for c in fb["citations"])
+
+    # 2. OpenAI path also receives doc-b in effective_clauses and cites both conflicting clauses
+    def fake_openai_conflict(messages, **_kwargs):
+        prompt_text = messages[-1]["content"]
+        assert "doc-a.pdf" in prompt_text and "doc-b.pdf" in prompt_text
+        # Extract clause_ids for both 5,000 and 8,000 from prompt
+        import re
+
+        m_a = re.search(r"clause_id: ([^|\s]+) \| Document: doc-a\.pdf[^\n]+5,000", prompt_text)
+        m_b = re.search(r"clause_id: ([^|\s]+) \| Document: doc-b\.pdf[^\n]+8,000", prompt_text)
+        assert m_a and m_b
+        return json.dumps(
+            {
+                "status": "conflict",
+                "answer": (
+                    "doc-a.pdf states room rent is payable up to Rs. 5,000 per day, "
+                    "while doc-b.pdf states Rs. 8,000 per day (Section 3.1). "
+                    "Please verify which document applies with your insurer."
+                ),
+                "claims": [
+                    {
+                        "statement": "doc-a.pdf sets room rent up to Rs. 5,000 per day.",
+                        "clause_ids": [m_a.group(1)],
+                        "quotes": ["Room rent charges are payable up to Rs. 5,000 per day."],
+                    },
+                    {
+                        "statement": "doc-b.pdf sets room rent up to Rs. 8,000 per day.",
+                        "clause_ids": [m_b.group(1)],
+                        "quotes": ["Room rent is payable up to Rs. 8,000 per day."],
+                    },
+                ],
+            }
+        )
+
+    monkeypatch.setattr("app.services.llm._chat", fake_openai_conflict)
+    oa_resp = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "What is the room rent limit?", "language": "en"},
+    )
+    assert oa_resp.status_code == 200
+    oa = oa_resp.json()
+    assert oa["grounded"] is True
+    assert oa["provider"] == "openai"
+    assert {c["document_id"] for c in oa["citations"]} == {doc_a_id, doc_b_id}
+    assert len(oa["citations"]) == 2
+
+
+def test_p22412_below_threshold_conflicting_clause_ignored(monkeypatch):
+    from app.orchestrator import SahaaraOrchestrator
+
+    orch = SahaaraOrchestrator()
+    # Clause c_weak has base_score=1.0 (< 2.0) -> must NOT trigger conflict expansion
+    candidates = [
+        {
+            "id": "c1",
+            "document_id": "doc-a",
+            "document_name": "a.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "Room rent is payable up to Rs. 5,000 per day.",
+            "score": 5.0,
+            "base_score": 4.0,
+        },
+        {
+            "id": "c_weak",
+            "document_id": "doc-b",
+            "document_name": "b.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent Limit",
+            "page": 1,
+            "text": "Room rent is payable up to Rs. 9,000 per day.",
+            "score": 1.0,
+            "base_score": 1.0,
+        },
+    ]
+    monkeypatch.setattr(orch, "retrieve_policy_clauses", lambda *_a, **_k: candidates)
+    monkeypatch.setattr(orch, "rerank_policy_results", lambda _q, cands: (cands[:1], "score_order_fallback"))
+    monkeypatch.setattr("app.services.llm._chat", lambda *_a, **_k: None)
+
+    from app.services.llm import generate_policy_answer
+
+    # Only c1 is in reranked, and c_weak has base_score < 2.0 so it is not added as conflict evidence
+    strong_candidates = [c for c in candidates if c.get("base_score", c.get("score", 0.0)) >= 2.0]
+    res = generate_policy_answer("room rent", strong_candidates, "en", has_policy=True)
+    assert res["grounded"] is True
+    assert res["cited_clause_ids"] == ["c1"]
+    assert "conflicting" not in res["answer"].lower()

@@ -124,6 +124,19 @@ def _chat(messages: list[dict], temperature: float = 0.2, max_tokens: int = 500)
 LANGUAGE_NAME = {"en": "English", "te": "Telugu", "hi": "Hindi"}
 
 
+CONFLICT_INTRO = {
+    "en": "Your policy records contain conflicting wording on this topic, so I cannot confirm which limit or rule applies:",
+    "te": "మీ పాలసీ పత్రాలలో ఈ అంశంపై పరస్పర విరుద్ధమైన నిబంధనలు ఉన్నాయి, కాబట్టి ఏది వర్తిస్తుందో నేను నిర్ధారించలేను:",
+    "hi": "आपके पॉलिसी दस्तावेज़ों में इस विषय पर परस्पर विरोधी शर्तें हैं, इसलिए मैं यह पुष्टि नहीं कर सकती कि कौन सी शर्त लागू होगी:",
+}
+
+CONFLICT_VERIFY = {
+    "en": "Please verify with your insurer which policy wording applies.",
+    "te": "దయచేసి ఏ పాలసీ నిబంధన వర్తిస్తుందో మీ ఇన్సూరెర్‌తో నిర్ధారించుకోండి.",
+    "hi": "कृपया अपनी बीमा कंपनी से पुष्टि करें कि कौन सी पॉलिसी शर्त लागू होती है।",
+}
+
+
 def _template_answer(question: str, clauses: list[dict], language: str) -> str:
     top = clauses[0]
     simple = (top.get("simple") or {}).get(language) or (top.get("simple") or {}).get("en", "")
@@ -661,6 +674,10 @@ def generate_policy_answer(
     if raw:
         return verify_policy_answer(raw, clauses, language)
 
+    conflict_pairs = _detect_conflict_pairs(clauses)
+    if conflict_pairs:
+        return _template_conflict_answer(clauses, conflict_pairs, language)
+
     top = clauses[0]
     if not (top.get("id") and _normalize_ws(top.get("text", "")) and top.get("section")):
         return {
@@ -675,6 +692,52 @@ def generate_policy_answer(
         "refused_guarantee": False,
         "provider": "demo_template",
         "cited_clause_ids": [top["id"]],
+    }
+
+
+def _template_conflict_answer(
+    clauses: list[dict], conflict_pairs: list[tuple[dict, dict]], language: str
+) -> dict:
+    conflict_ids = {c.get("id") for pair in conflict_pairs for c in pair if c.get("id")}
+    conflicting = [c for c in clauses if c.get("id") in conflict_ids]
+    if len(conflicting) < 2 or any(
+        not (c.get("id") and _normalize_ws(c.get("text", "")) and c.get("section"))
+        for c in conflicting
+    ):
+        return {
+            "answer": NOT_FOUND.get(language, NOT_FOUND["en"]),
+            "grounded": False,
+            "refused_guarantee": False,
+            "provider": "demo",
+            "cited_clause_ids": [],
+        }
+
+    distinct_doc_ids = {c.get("document_id") for c in conflicting if c.get("document_id")}
+    if len(distinct_doc_ids) >= 2 and any(not c.get("document_name") for c in conflicting):
+        return {
+            "answer": NOT_FOUND.get(language, NOT_FOUND["en"]),
+            "grounded": False,
+            "refused_guarantee": False,
+            "provider": "demo",
+            "cited_clause_ids": [],
+        }
+
+    lines = [CONFLICT_INTRO.get(language, CONFLICT_INTRO["en"]), ""]
+    for c in conflicting:
+        doc_label = c.get("document_name") or "Uploaded policy"
+        lines.append(
+            f"- {doc_label} (Section {c['section']}, page {c.get('page', 1)}): \"{_normalize_ws(c['text'])}\""
+        )
+    lines.append("")
+    lines.append(CONFLICT_VERIFY.get(language, CONFLICT_VERIFY["en"]))
+    lines.append(DISCLAIMER.get(language, DISCLAIMER["en"]))
+    return {
+        "answer": "\n".join(lines),
+        "grounded": True,
+        "refused_guarantee": False,
+        "provider": "demo_template",
+        "verification_status": "conflict",
+        "cited_clause_ids": [c["id"] for c in conflicting],
     }
 
 

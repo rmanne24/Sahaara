@@ -164,13 +164,20 @@ def pack_dict(pack: ClaimPackVersion) -> dict:
 
 
 def exchange_dict(exchange: AssistantExchange) -> dict:
+    citations = exchange.citations if isinstance(exchange.citations, list) else []
+    grounded = bool(exchange.grounded)
+    provider = exchange.provider or "demo"
+    refused_guarantee = provider == "guardrail"
+    confidence = 0.0 if (not grounded or not citations) else None
     return {
         "id": exchange.id,
         "question": exchange.question,
         "answer": exchange.answer,
-        "language": exchange.language,
-        "citations": exchange.citations or [],
-        "grounded": exchange.grounded,
-        "provider": exchange.provider,
+        "language": exchange.language or "en",
+        "citations": citations,
+        "grounded": grounded,
+        "refused_guarantee": refused_guarantee,
+        "confidence": confidence,
+        "provider": provider,
         "created_at": exchange.created_at.isoformat(),
     }
