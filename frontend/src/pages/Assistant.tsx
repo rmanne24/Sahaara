@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BookOpen, Bot, CornerDownLeft, FileWarning, ShieldQuestion, Sparkles } from 'lucide-react'
+import { BookOpen, Bot, CornerDownLeft, FileText, FileWarning, ShieldAlert, ShieldQuestion, Sparkles } from 'lucide-react'
 import { BackLink } from '@/components/AppShell'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/input'
@@ -8,6 +8,23 @@ import { Badge, EmptyState, ErrorNotice, LoadingBlock } from '@/components/ui/mi
 import { api, type PolicyAnswer } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { cn, formatTime } from '@/lib/utils'
+
+const KNOWN_CLAUSE_TYPES = new Set([
+  'coverage',
+  'exclusion',
+  'waiting_period',
+  'limit',
+  'documents_required',
+  'condition',
+  'general',
+])
+
+function clauseTypeKey(clauseType?: string | null): string {
+  if (clauseType && KNOWN_CLAUSE_TYPES.has(clauseType)) {
+    return `assistant.clauseType.${clauseType}`
+  }
+  return 'assistant.clauseType.general'
+}
 
 export default function Assistant() {
   const { t, lang } = useI18n()
@@ -100,7 +117,16 @@ export default function Assistant() {
         aria-label={t('assistant.title')}
         className="hc-card min-h-[320px] rounded-3xl border border-line bg-white p-4 shadow-soft sm:p-6"
       >
-        {messages.length === 0 && !ask.isPending ? (
+        {historyQuery.isLoading && messages.length === 0 ? (
+          <LoadingBlock label={t('assistant.historyLoading')} />
+        ) : historyQuery.isError && messages.length === 0 ? (
+          <div className="space-y-3 py-4">
+            <ErrorNotice message={t('assistant.historyError')} />
+            <Button type="button" variant="secondary" onClick={() => void historyQuery.refetch()}>
+              {t('assistant.retry')}
+            </Button>
+          </div>
+        ) : messages.length === 0 && !ask.isPending ? (
           <div className="flex flex-col items-center justify-center py-10 text-center">
             <span className="flex h-14 w-14 items-center justify-center rounded-full bg-mint text-primary">
               <ShieldQuestion className="h-7 w-7" aria-hidden="true" />
@@ -109,7 +135,25 @@ export default function Assistant() {
           </div>
         ) : (
           <ul className="space-y-5">
-            {messages.map((message) => (
+            {historyQuery.isError && (
+              <li>
+                <div className="space-y-2">
+                  <ErrorNotice message={t('assistant.historyError')} />
+                  <Button type="button" variant="secondary" onClick={() => void historyQuery.refetch()}>
+                    {t('assistant.retry')}
+                  </Button>
+                </div>
+              </li>
+            )}
+            {messages.map((message) => {
+              const isRefusal = Boolean(message.refused_guarantee)
+              const isNotFound = !message.grounded && !isRefusal
+              const distinctDocCount = new Set(
+                message.citations
+                  .map((c) => c.document_id ?? c.document_name)
+                  .filter((v): v is string => Boolean(v)),
+              ).size
+              return (
               <li key={message.id}>
                 <div className="flex justify-end">
                   <p className="max-w-[85%] rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-base text-white">
@@ -126,15 +170,23 @@ export default function Assistant() {
                         'rounded-2xl rounded-tl-md border px-4 py-3',
                         message.grounded
                           ? 'border-line bg-canvas'
-                          : 'border-[#F3DFC0] bg-[#FFFBF3]',
+                          : isRefusal
+                            ? 'border-line bg-cream'
+                            : 'border-[#F3DFC0] bg-[#FFFBF3]',
                       )}
                     >
                       <p className="whitespace-pre-wrap text-base leading-relaxed text-ink">
                         {message.answer}
                       </p>
-                      {!message.grounded && (
+                      {isRefusal && (
+                        <p className="mt-2 flex items-center gap-1.5 text-xs font-semibold text-deep">
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          {t('assistant.guaranteeRefused')}
+                        </p>
+                      )}
+                      {isNotFound && (
                         <p className="mt-2 flex items-center gap-1.5 text-xs font-semibold text-[#8A5A12]">
-                          <FileWarning className="h-3.5 w-3.5" aria-hidden="true" />
+                          <FileWarning className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           {t('assistant.notGrounded')}
                         </p>
                       )}
@@ -142,17 +194,31 @@ export default function Assistant() {
 
                     {message.citations.length > 0 && (
                       <div className="mt-3">
-                        <p className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-primary">
-                          <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                          {t('assistant.citations')}
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-primary">
+                            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                            {t('assistant.citations')}
+                          </p>
+                          {distinctDocCount > 1 && (
+                            <span className="rounded-full border border-line bg-cream px-2.5 py-0.5 text-[11px] font-medium text-deep">
+                              {t('assistant.multipleDocuments', { count: distinctDocCount })}
+                            </span>
+                          )}
+                        </div>
                         <ul className="mt-2 space-y-2">
-                          {message.citations.map((citation) => (
+                          {message.citations.map((citation, index) => (
                             <li
-                              key={citation.clause_id}
+                              key={`${citation.clause_id}-${index}`}
                               className="rounded-2xl border border-[#cfe5da] bg-mint/50 p-3"
                             >
                               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-deep">
+                                <span className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold text-deep">
+                                  <FileText className="h-3 w-3 text-primary" aria-hidden="true" />
+                                  {citation.document_name || t('assistant.legacyDocument')}
+                                </span>
+                                <span className="rounded-full bg-white/80 px-2 py-0.5 text-[11px] font-medium text-primary">
+                                  {t(clauseTypeKey(citation.clause_type))}
+                                </span>
                                 <span>
                                   {t('assistant.section', { section: citation.section })}
                                 </span>
@@ -177,7 +243,8 @@ export default function Assistant() {
                   </div>
                 </div>
               </li>
-            ))}
+              )
+            })}
             {ask.isPending && (
               <li className="flex items-center gap-2.5 text-sm text-muted" role="status">
                 <span className="flex h-8 w-8 items-center justify-center rounded-full bg-mint text-primary">

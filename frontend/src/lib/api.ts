@@ -228,18 +228,31 @@ export interface ActivityEvent {
   created_at: string
 }
 
+export interface PolicyCitation {
+  clause_id: string
+  document_id?: string | null
+  document_name?: string | null
+  clause_type?: string | null
+  source?: string | null
+  section: string
+  heading: string
+  page: number
+  quote: string
+}
+
 export interface PolicyAnswer {
   id: string
   question: string
   answer: string
   language: Lang
   grounded: boolean
-  refused_guarantee: boolean
-  citations: { clause_id: string; section: string; heading: string; page: number; quote: string }[]
-  confidence: number
-  retrieval: { candidates: number; rerank_method: string; semantic: boolean }
+  refused_guarantee?: boolean
+  citations: PolicyCitation[]
+  confidence?: number | null
+  retrieval?: { candidates: number; rerank_method: string; semantic: boolean }
   provider: string
   created_at: string
+  sie?: { configured: boolean; mode: string }
 }
 
 export interface ClaimPack {
