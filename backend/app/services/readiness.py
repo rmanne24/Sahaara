@@ -6,7 +6,8 @@ consistency of the extracted facts (20). Issues carry actions the UI can render.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+import re
 
 from sqlalchemy.orm import Session
 
@@ -129,8 +130,42 @@ def _field_values(claim: Claim, field_name: str) -> list[ExtractedField]:
     ]
 
 
+HONORIFICS_RE = re.compile(r"^(?:mr|mrs|ms|smt|shri|dr)\.?\s+", re.IGNORECASE)
+
+
 def _describe_values(values: list[tuple[str, str]]) -> str:
     return ", ".join(f"{value} ({doc})" for value, doc in values)
+
+
+def _normalise_for_comparison(field_name: str, value: str) -> str:
+    cleaned = re.sub(r"\s+", " ", value.strip())
+    if not cleaned:
+        return ""
+    if field_name == "claimant_name":
+        cleaned = HONORIFICS_RE.sub("", cleaned)
+        cleaned = re.sub(r"[.,]", "", cleaned)
+        return re.sub(r"\s+", " ", cleaned).strip().lower()
+    if field_name == "hospital_name":
+        cleaned = cleaned.replace("&", " and ")
+        cleaned = re.sub(r"[.,]", "", cleaned)
+        return re.sub(r"\s+", " ", cleaned).strip().lower()
+    if field_name == "policy_number":
+        return re.sub(r"[\s\-/]+", "", cleaned.upper())
+    if field_name == "bill_amount":
+        try:
+            return f"{float(cleaned):.2f}"
+        except ValueError:
+            return cleaned.lower()
+    return cleaned.lower()
+
+
+def _parse_iso_date(raw: str | None) -> date | None:
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError:
+        return None
 
 
 def evaluate_claim(db: Session, claim: Claim) -> dict:
@@ -166,13 +201,39 @@ def evaluate_claim(db: Session, claim: Claim) -> dict:
 
     # --- conflicts ---------------------------------------------------------
     conflicts: list[dict] = []
-    for field_name in ("admission_date", "discharge_date", "bill_amount"):
-        rows = _field_values(claim, field_name)
-        values = sorted({row.value for row in rows})
-        if len(values) > 1:
+    for field_name in (
+        "admission_date",
+        "discharge_date",
+        "bill_amount",
+        "claimant_name",
+        "hospital_name",
+        "policy_number",
+    ):
+        rows = [row for row in _field_values(claim, field_name) if row.value and row.value.strip()]
+        by_doc: dict[str, list[ExtractedField]] = {}
+        for row in rows:
+            by_doc.setdefault(row.document_id, []).append(row)
+        if len(by_doc) < 2:
+            continue
+
+        per_doc_rows = [
+            max(doc_rows, key=lambda r: (r.status == "confirmed", r.confidence))
+            for doc_rows in by_doc.values()
+        ]
+        has_confirmed = any(r.status == "confirmed" for r in per_doc_rows)
+        comparable_rows = (
+            [r for r in per_doc_rows if r.status != "needs_verification"]
+            if has_confirmed
+            else per_doc_rows
+        )
+        normalised_keys = {
+            _normalise_for_comparison(field_name, row.value) for row in comparable_rows
+        } - {""}
+        if len(normalised_keys) > 1:
+            values = sorted({row.value.strip() for row in comparable_rows})
             detail = [
                 (row.value, row.document.original_filename if row.document else "document")
-                for row in rows
+                for row in comparable_rows
             ]
             conflicts.append(
                 {
@@ -183,8 +244,10 @@ def evaluate_claim(db: Session, claim: Claim) -> dict:
                             "document_id": row.document_id,
                             "document_name": row.document.original_filename if row.document else "",
                             "value": row.value,
+                            "confidence": row.confidence,
+                            "status": row.status,
                         }
-                        for row in rows
+                        for row in comparable_rows
                     ],
                 }
             )
@@ -227,7 +290,7 @@ def evaluate_claim(db: Session, claim: Claim) -> dict:
                         "/app/claim",
                     )
                 )
-            else:
+            elif field_name == "bill_amount":
                 issues.append(
                     _issue(
                         "conflicting_bill_amounts",
@@ -242,6 +305,155 @@ def evaluate_claim(db: Session, claim: Claim) -> dict:
                         "/app/claim",
                     )
                 )
+            elif field_name == "claimant_name":
+                issues.append(
+                    _issue(
+                        "conflicting_claimant_names",
+                        "attention",
+                        {"en": "Patient names differ", "te": "రోగి పేర్లు వేరుగా ఉన్నాయి", "hi": "मरीज़ के नाम अलग हैं"},
+                        {
+                            "en": f"Different patient names were read across documents ({_describe_values(detail)}). Please confirm the right spelling.",
+                            "te": f"పత్రాలలో వేర్వేరు రోగి పేర్లు కనిపించాయి ({_describe_values(detail)}). సరైన పేరు నిర్ధారించండి.",
+                            "hi": f"दस्तावेज़ों में मरीज़ के अलग-अलग नाम हैं ({_describe_values(detail)}). सही नाम की पुष्टि करें।",
+                        },
+                        {"en": "Confirm patient name", "te": "రోగి పేరు నిర్ధారించండి", "hi": "मरीज़ का नाम पुष्टि करें"},
+                        "/app/claim",
+                    )
+                )
+            elif field_name == "hospital_name":
+                issues.append(
+                    _issue(
+                        "conflicting_hospital_names",
+                        "attention",
+                        {"en": "Hospital names differ", "te": "ఆసుపత్రి పేర్లు వేరుగా ఉన్నాయి", "hi": "अस्पताल के नाम अलग हैं"},
+                        {
+                            "en": f"Documents mention different hospital names ({_describe_values(detail)}). Please confirm which hospital treated the patient.",
+                            "te": f"పత్రాలలో వేర్వేరు ఆసుపత్రి పేర్లు ఉన్నాయి ({_describe_values(detail)}). సరైన ఆసుపత్రిని నిర్ధారించండి.",
+                            "hi": f"दस्तावेज़ों में अलग-अलग अस्पताल के नाम हैं ({_describe_values(detail)}). सही अस्पताल की पुष्टि करें।",
+                        },
+                        {"en": "Confirm hospital name", "te": "ఆసుపత్రి పేరు నిర్ధారించండి", "hi": "अस्पताल का नाम पुष्टि करें"},
+                        "/app/claim",
+                    )
+                )
+            elif field_name == "policy_number":
+                issues.append(
+                    _issue(
+                        "conflicting_policy_numbers",
+                        "attention",
+                        {"en": "Policy numbers do not match", "te": "పాలసీ నంబర్లు సరిపోలడం లేదు", "hi": "पॉलिसी नंबर मेल नहीं खाते"},
+                        {
+                            "en": f"Documents list different policy numbers ({_describe_values(detail)}). Please verify the policy number.",
+                            "te": f"పత్రాలలో వేర్వేరు పాలసీ నంబర్లు ఉన్నాయి ({_describe_values(detail)}). సరైన పాలసీ నంబర్‌ను నిర్ధారించండి.",
+                            "hi": f"दस्तावेज़ों में अलग-अलग पॉलिसी नंबर हैं ({_describe_values(detail)}). सही पॉलिसी नंबर सत्यापित करें।",
+                        },
+                        {"en": "Confirm policy number", "te": "పాలసీ నంబర్ నిర్ధారించండి", "hi": "पॉलिसी नंबर पुष्टि करें"},
+                        "/app/claim",
+                    )
+                )
+
+    # --- date ordering & bill date checks ---------------------------------
+    admission_dt = _parse_iso_date(field_sources.get("admission_date"))
+    discharge_dt = _parse_iso_date(field_sources.get("discharge_date"))
+    if admission_dt and discharge_dt and discharge_dt < admission_dt:
+        stay_sources = [
+            {
+                "document_id": row.document_id,
+                "document_name": row.document.original_filename if row.document else "",
+                "value": f"{row.field_name}: {row.value}",
+            }
+            for row in (*_field_values(claim, "admission_date"), *_field_values(claim, "discharge_date"))
+        ]
+        conflicts.append(
+            {
+                "field": "stay_date_order",
+                "values": [admission_dt.isoformat(), discharge_dt.isoformat()],
+                "sources": stay_sources,
+            }
+        )
+        issues.append(
+            _issue(
+                "invalid_stay_dates",
+                "blocking",
+                {"en": "Discharge date is before admission", "te": "డిశ్చార్జ్ తేదీ అడ్మిషన్ కంటే ముందుంది", "hi": "छुट्टी की तारीख भर्ती से पहले है"},
+                {
+                    "en": (
+                        f"The discharge date ({discharge_dt.isoformat()}) is earlier than the admission date "
+                        f"({admission_dt.isoformat()}). Please check and correct the hospital dates."
+                    ),
+                    "te": (
+                        f"డిశ్చార్జ్ తేదీ ({discharge_dt.isoformat()}) అడ్మిషన్ తేదీ ({admission_dt.isoformat()}) కంటే ముందుగా ఉంది. "
+                        "దయచేసి తేదీలను సరిచేయండి."
+                    ),
+                    "hi": (
+                        f"छुट्टी की तारीख ({discharge_dt.isoformat()}) भर्ती की तारीख ({admission_dt.isoformat()}) से पहले है। "
+                        "कृपया तारीखें जाँचें और सुधारें।"
+                    ),
+                },
+                {"en": "Confirm hospital dates", "te": "ఆసుపత్రి తేదీలను నిర్ధారించండి", "hi": "अस्पताल की तारीखें पुष्टि करें"},
+                "/app/claim",
+            )
+        )
+
+    bill_date_rows = [
+        row for row in _field_values(claim, "bill_date") if row.value and row.value.strip()
+    ]
+    selected_bill_date = (
+        max(bill_date_rows, key=lambda r: (r.status == "confirmed", r.confidence))
+        if bill_date_rows
+        else None
+    )
+    bill_dt = _parse_iso_date(selected_bill_date.value) if selected_bill_date else None
+    if selected_bill_date and selected_bill_date.status != "confirmed":
+        if bill_dt and admission_dt and bill_dt < admission_dt:
+            issues.append(
+                _issue(
+                    "bill_date_before_admission",
+                    "attention",
+                    {"en": "Bill date is before admission", "te": "బిల్లు తేదీ అడ్మిషన్ కంటే ముందుంది", "hi": "बिल की तारीख भर्ती से पहले है"},
+                    {
+                        "en": (
+                            f"The bill date ({bill_dt.isoformat()}) is earlier than the admission date "
+                            f"({admission_dt.isoformat()}). Please confirm this bill belongs to this stay."
+                        ),
+                        "te": (
+                            f"బిల్లు తేదీ ({bill_dt.isoformat()}) అడ్మిషన్ తేదీ ({admission_dt.isoformat()}) కంటే ముందుగా ఉంది. "
+                            "ఈ బిల్లు ఈ ఆసుపత్రి సందర్శనకు సంబంధించినదేనా నిర్ధారించండి."
+                        ),
+                        "hi": (
+                            f"बिल की तारीख ({bill_dt.isoformat()}) भर्ती की तारीख ({admission_dt.isoformat()}) से पहले है। "
+                            "कृपया पुष्टि करें कि यह बिल इसी भर्ती का है।"
+                        ),
+                    },
+                    {"en": "Review bill details", "te": "బిల్లు వివరాలను చూడండి", "hi": "बिल विवरण देखें"},
+                    "/app/claim",
+                    document_id=selected_bill_date.document_id,
+                )
+            )
+        elif bill_dt and discharge_dt and (bill_dt - discharge_dt).days > 90:
+            issues.append(
+                _issue(
+                    "bill_date_far_after_discharge",
+                    "attention",
+                    {"en": "Bill date is much later than discharge", "te": "బిల్లు తేదీ డిశ్చార్జ్ తర్వాత చాలా ఆలస్యంగా ఉంది", "hi": "बिल की तारीख छुट्टी के बहुत बाद की है"},
+                    {
+                        "en": (
+                            f"The bill date ({bill_dt.isoformat()}) is more than 90 days after discharge "
+                            f"({discharge_dt.isoformat()}). Please confirm it is for the same hospital stay."
+                        ),
+                        "te": (
+                            f"బిల్లు తేదీ ({bill_dt.isoformat()}) డిశ్చార్జ్ ({discharge_dt.isoformat()}) తర్వాత 90 రోజులకు పైగా ఉంది. "
+                            "అదే చికిత్సకు సంబంధించినదా నిర్ధారించండి."
+                        ),
+                        "hi": (
+                            f"बिल की तारीख ({bill_dt.isoformat()}) छुट्टी ({discharge_dt.isoformat()}) के 90 दिन से अधिक बाद की है। "
+                            "कृपया पुष्टि करें।"
+                        ),
+                    },
+                    {"en": "Review bill details", "te": "బిల్లు వివరాలను చూడండి", "hi": "बिल विवरण देखें"},
+                    "/app/claim",
+                    document_id=selected_bill_date.document_id,
+                )
+            )
 
     unverified = [
         f

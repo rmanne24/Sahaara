@@ -160,13 +160,34 @@ class SahaaraOrchestrator:
         self, db: Session, claim: Claim, document: Document, text: str, pages: list[str]
     ) -> list[ExtractedField]:
         candidates = extract_fields(text, pages, document.quality)
-        # SIE GLiNER assist (only when configured, and only quoted values)
-        if sie_client.is_configured and text:
-            candidates.extend(detect_entities_with_sie(text[:4000], sie_client))
+        # SIE GLiNER assist (never for bank_details; only when configured and grounded)
+        if sie_client.is_configured and text and document.doc_type != "bank_details":
+            candidates.extend(
+                detect_entities_with_sie(
+                    text,
+                    sie_client,
+                    pages=pages,
+                    doc_type=document.doc_type,
+                )
+            )
+
+        protected_fields = {
+            f.field_name
+            for f in document.fields
+            if f.status in {"confirmed", "rejected"}
+        }
+        for stale in list(document.fields):
+            if stale.status not in {"confirmed", "rejected"}:
+                db.delete(stale)
+        db.flush()
 
         created: list[ExtractedField] = []
-        seen: set[str] = set()
-        for candidate in sorted(candidates, key=lambda c: c["confidence"], reverse=True):
+        seen: set[str] = set(protected_fields)
+        for candidate in sorted(
+            candidates,
+            key=lambda c: (c.get("extractor") == "rule_based", c["confidence"]),
+            reverse=True,
+        ):
             if candidate["field_name"] in seen:
                 continue
             seen.add(candidate["field_name"])
