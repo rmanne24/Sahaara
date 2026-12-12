@@ -138,6 +138,33 @@ def _template_answer(question: str, clauses: list[dict], language: str) -> str:
     return "\n".join(lines)
 
 
+def build_policy_prompt(question: str, clauses: list[dict], language: str) -> str:
+    blocks: list[str] = []
+    for c in clauses:
+        doc_name = c.get("document_name") or "Uploaded policy"
+        doc_id = c.get("document_id") or "legacy"
+        clause_type = c.get("clause_type") or "general"
+        blocks.append(
+            f"[Document: {doc_name} | document_id: {doc_id} | clause_type: {clause_type} | "
+            f"Section {c['section']}, page {c['page']}] {c['heading']}: {c['text']}"
+        )
+    context = "\n\n".join(blocks)
+    return (
+        "You explain an Indian health-insurance policy to a senior citizen in simple language, "
+        f"in {LANGUAGE_NAME.get(language, 'English')}. Use ONLY the clauses provided. "
+        "Never promise that a claim will be approved. Never add coverage that is not in the text. "
+        "Different uploaded documents may represent different policy versions, riders, addenda, "
+        "or other documents. Do not assume that the newest document is authoritative, and do not "
+        "silently merge conflicting clauses. If documents conflict and their relationship cannot "
+        "be established from the text, explain the ambiguity with each document name and ask the "
+        "user to verify the applicable policy wording. "
+        "Answer in at most five short sentences, mention the section number, then add one line "
+        "reminding the reader that only the insurer decides claims. Ask the user to confirm "
+        "anything unclear with the insurer.\n\n"
+        f"Policy clauses:\n{context}\n\nQuestion: {question}\nAnswer:"
+    )
+
+
 def generate_policy_answer(
     question: str, clauses: list[dict], language: str, has_policy: bool = True
 ) -> dict:
@@ -164,18 +191,7 @@ def generate_policy_answer(
             "provider": "demo",
         }
 
-    context = "\n\n".join(
-        f"[Section {c['section']}, page {c['page']}] {c['heading']}: {c['text']}" for c in clauses
-    )
-    prompt = (
-        "You explain an Indian health-insurance policy to a senior citizen in simple language, "
-        f"in {LANGUAGE_NAME.get(language, 'English')}. Use ONLY the clauses provided. "
-        "Never promise that a claim will be approved. Never add coverage that is not in the text. "
-        "Answer in at most five short sentences, mention the section number, then add one line "
-        "reminding the reader that only the insurer decides claims. Ask the user to confirm "
-        "anything unclear with the insurer.\n\n"
-        f"Policy clauses:\n{context}\n\nQuestion: {question}\nAnswer:"
-    )
+    prompt = build_policy_prompt(question, clauses, language)
     answer = _chat(
         [
             {"role": "system", "content": "You are Sahaara, a careful, warm claims companion."},

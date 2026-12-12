@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any
 
 import httpx
@@ -149,16 +150,45 @@ class SIEClient:
         if not isinstance(scores, list):
             return None
         parsed: list[dict] = []
-        for entry in scores:
+        for idx, entry in enumerate(scores):
             if not isinstance(entry, dict):
                 continue
+            raw_score = entry.get("score")
+            score: float | None = None
+            if raw_score is not None and not isinstance(raw_score, bool):
+                try:
+                    val = float(raw_score)
+                    if not (math.isnan(val) or math.isinf(val)):
+                        score = val
+                except (TypeError, ValueError):
+                    score = None
+
+            raw_rank = entry.get("rank")
+            rank: float | None = None
+            if raw_rank is not None and not isinstance(raw_rank, bool):
+                try:
+                    rval = float(raw_rank)
+                    if not (math.isnan(rval) or math.isinf(rval)):
+                        rank = rval
+                except (TypeError, ValueError):
+                    rank = None
+
             parsed.append(
                 {
                     "id": entry.get("item_id") or entry.get("id"),
-                    "score": float(entry.get("score", 0.0)),
+                    "score": score,
                     "rank": entry.get("rank"),
+                    "_sort_key": (
+                        (0, -score, idx)
+                        if score is not None
+                        else ((1, rank, idx) if rank is not None else (2, 0.0, idx))
+                    ),
                 }
             )
+        if parsed:
+            parsed.sort(key=lambda item: item["_sort_key"])
+            for item in parsed:
+                item.pop("_sort_key", None)
         return parsed or None
 
     def extract_entities(self, text: str, labels: list[str]) -> list[dict] | None:

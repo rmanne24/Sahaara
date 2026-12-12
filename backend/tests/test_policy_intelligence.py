@@ -673,3 +673,562 @@ def test_unparseable_policy_cleans_extracted_fields_and_preserves_other_docs(
 
         old_clauses = list(db.scalars(select(PolicyClause).where(PolicyClause.document_id == good_id)))
         assert len(old_clauses) >= 1
+
+
+def test_clause_type_intent_prioritization_for_waiting_exclusion_limit_and_docs():
+    with SessionLocal() as db:
+        senior = db.scalar(select(User).where(User.role == "senior"))
+        claim = Claim(
+            reference="SAH-2026-9921",
+            senior_id=senior.id,
+            title="Clause Type Intent Test",
+            status="in_progress",
+            stage=2,
+            language="en",
+            source="guided",
+        )
+        db.add(claim)
+        db.flush()
+
+        doc = Document(
+            claim_id=claim.id,
+            uploaded_by_id=senior.id,
+            uploaded_by_role="senior",
+            doc_type="policy",
+            original_filename="intent-policy.pdf",
+            stored_path="intent-policy.pdf",
+            mime_type="application/pdf",
+            status="processed",
+            quality="good",
+            is_synthetic=False,
+        )
+        db.add(doc)
+        db.flush()
+
+        clauses = [
+            PolicyClause(
+                claim_id=claim.id,
+                document_id=doc.id,
+                section="2.1",
+                heading="General Hospitalisation Coverage",
+                text="Inpatient hospitalisation expenses for cataract surgery are covered.",
+                page=1,
+                clause_type="coverage",
+                source="parsed_pdf",
+                keywords="hospitalisation cataract surgery covered",
+                simple_explanation={},
+            ),
+            PolicyClause(
+                claim_id=claim.id,
+                document_id=doc.id,
+                section="5.1",
+                heading="Waiting Period",
+                text="A waiting period of 24 months applies to cataract surgery.",
+                page=2,
+                clause_type="waiting_period",
+                source="parsed_pdf",
+                keywords="waiting period cataract surgery",
+                simple_explanation={},
+            ),
+            PolicyClause(
+                claim_id=claim.id,
+                document_id=doc.id,
+                section="5.2",
+                heading="Notice Condition",
+                text="Intimation for cataract surgery must be submitted within 48 hours.",
+                page=2,
+                clause_type="condition",
+                source="parsed_pdf",
+                keywords="cataract surgery condition",
+                simple_explanation={},
+            ),
+            PolicyClause(
+                claim_id=claim.id,
+                document_id=doc.id,
+                section="6.1",
+                heading="Cosmetic Exclusions",
+                text="Cosmetic surgery and dental implants are excluded unless due to accident.",
+                page=3,
+                clause_type="exclusion",
+                source="parsed_pdf",
+                keywords="cosmetic surgery dental excluded",
+                simple_explanation={},
+            ),
+            PolicyClause(
+                claim_id=claim.id,
+                document_id=doc.id,
+                section="6.2",
+                heading="Accident Coverage",
+                text="Reconstructive surgery after an accident is covered under this policy.",
+                page=3,
+                clause_type="coverage",
+                source="parsed_pdf",
+                keywords="accident surgery covered",
+                simple_explanation={},
+            ),
+            PolicyClause(
+                claim_id=claim.id,
+                document_id=doc.id,
+                section="3.1",
+                heading="Room Rent Limit",
+                text="Room rent is capped up to 1% of sum insured per day.",
+                page=4,
+                clause_type="limit",
+                source="parsed_pdf",
+                keywords="room rent limit cap",
+                simple_explanation={},
+            ),
+            PolicyClause(
+                claim_id=claim.id,
+                document_id=doc.id,
+                section="7.1",
+                heading="Documents Required",
+                text="Submit claim form, discharge summary, and original bills for reimbursement.",
+                page=5,
+                clause_type="documents_required",
+                source="parsed_pdf",
+                keywords="documents required claim form discharge summary",
+                simple_explanation={},
+            ),
+        ]
+        db.add_all(clauses)
+        db.commit()
+        db.refresh(claim)
+
+        from app.services.retrieval import retrieve_policy_clauses
+
+        wp = retrieve_policy_clauses(db, claim, "What is the waiting period for cataract surgery?")
+        assert wp[0]["clause_type"] == "waiting_period"
+        assert any(c["clause_type"] == "condition" for c in wp)
+
+        excl = retrieve_policy_clauses(db, claim, "Is cosmetic surgery after an accident excluded?")
+        assert excl[0]["clause_type"] == "exclusion"
+        assert any(c["clause_type"] == "coverage" for c in excl)
+
+        lim = retrieve_policy_clauses(db, claim, "What is the room rent limit?")
+        assert lim[0]["clause_type"] == "limit"
+
+        docs = retrieve_policy_clauses(db, claim, "What documents are required for reimbursement?")
+        assert docs[0]["clause_type"] == "documents_required"
+
+        db.delete(claim)
+        db.commit()
+
+
+def test_sie_rerank_sorts_unsorted_and_handles_missing_scores(monkeypatch):
+    from app.services.retrieval import rerank_policy_results
+
+    candidates = [
+        {"id": "c1", "heading": "H1", "text": "Room rent limit", "score": 4.0},
+        {"id": "c2", "heading": "H2", "text": "ICU limit", "score": 3.5},
+        {"id": "c3", "heading": "H3", "text": "Weak tail", "score": 2.1},
+    ]
+
+    class _UnsortedSIE:
+        is_configured = True
+
+        def score(self, _query, _items):
+            return [
+                {"id": "c3", "score": -1.5},
+                {"id": "c1", "score": 0.4},
+                {"id": "c2", "score": 2.3},
+            ]
+
+    monkeypatch.setattr("app.services.retrieval.sie_client", _UnsortedSIE())
+    reranked, method = rerank_policy_results("icu limit", candidates)
+    assert method == "sie_rerank"
+    assert [c["id"] for c in reranked] == ["c2", "c1"]
+    assert reranked[0]["rerank_score"] == 2.3
+
+    class _MissingScoreSIE:
+        is_configured = True
+
+        def score(self, _query, _items):
+            return [
+                {"id": "c2", "rank": 1},
+                {"id": "c1", "rank": 2},
+            ]
+
+    monkeypatch.setattr("app.services.retrieval.sie_client", _MissingScoreSIE())
+    reranked_missing, method_missing = rerank_policy_results("icu limit", candidates)
+    assert method_missing == "sie_rerank"
+    assert [c["id"] for c in reranked_missing] == ["c2", "c1"]
+    assert "rerank_score" not in reranked_missing[0]
+
+
+def test_weak_tail_candidate_filtering():
+    with SessionLocal() as db:
+        senior = db.scalar(select(User).where(User.role == "senior"))
+        claim = Claim(
+            reference="SAH-2026-9922",
+            senior_id=senior.id,
+            title="Weak Tail Filter Test",
+            status="in_progress",
+            stage=2,
+            language="en",
+            source="guided",
+        )
+        db.add(claim)
+        db.flush()
+        doc = Document(
+            claim_id=claim.id,
+            uploaded_by_id=senior.id,
+            uploaded_by_role="senior",
+            doc_type="policy",
+            original_filename="tail-policy.pdf",
+            stored_path="tail-policy.pdf",
+            mime_type="application/pdf",
+            status="processed",
+            quality="good",
+            is_synthetic=False,
+        )
+        db.add(doc)
+        db.flush()
+
+        strong = PolicyClause(
+            claim_id=claim.id,
+            document_id=doc.id,
+            section="3.1",
+            heading="Room Rent Limit",
+            text="Room rent charges are payable up to Rs. 5,000 per day.",
+            page=1,
+            clause_type="limit",
+            source="parsed_pdf",
+            keywords="room rent limit per day",
+            simple_explanation={},
+        )
+        weak_noise = PolicyClause(
+            claim_id=claim.id,
+            document_id=doc.id,
+            section="9.1",
+            heading="Arbitration",
+            text="Any dispute regarding rental equipment shall be resolved in Mumbai.",
+            page=9,
+            clause_type="general",
+            source="parsed_pdf",
+            keywords="arbitration dispute",
+            simple_explanation={},
+        )
+        db.add_all([strong, weak_noise])
+        db.commit()
+        db.refresh(claim)
+
+        from app.services.retrieval import retrieve_policy_clauses
+
+        results = retrieve_policy_clauses(db, claim, "What is the room rent limit?")
+        assert [r["section"] for r in results] == ["3.1"]
+
+        db.delete(claim)
+        db.commit()
+
+
+def test_multi_document_provenance_seed_exclusion_and_legacy_fallback(client, senior_headers, new_claim):
+    claim_id = new_claim["id"]
+    pdf_a = _build_pdf_bytes([["3.1 Room Rent", "Room rent is payable up to Rs. 5,000 per day."]])
+    pdf_b = _build_pdf_bytes([["5.1 Waiting Period", "Pre-existing diseases have a 36 month waiting period."]])
+
+    up_a = client.post(
+        f"/api/claims/{claim_id}/documents",
+        headers=senior_headers,
+        files={"file": ("base-policy.pdf", pdf_a, "application/pdf")},
+        data={"doc_type": "policy", "process_now": "true"},
+    )
+    assert up_a.status_code == 201
+    doc_a_id = up_a.json()["document"]["id"]
+
+    up_b = client.post(
+        f"/api/claims/{claim_id}/documents",
+        headers=senior_headers,
+        files={"file": ("rider-policy.pdf", pdf_b, "application/pdf")},
+        data={"doc_type": "policy", "process_now": "true"},
+    )
+    assert up_b.status_code == 201
+    doc_b_id = up_b.json()["document"]["id"]
+
+    # Inject a synthetic seed_template clause to verify real parsed_pdf clauses exclude it
+    with SessionLocal() as db:
+        db.add(
+            PolicyClause(
+                claim_id=claim_id,
+                document_id=None,
+                section="9.9",
+                heading="Seed Waiting Period",
+                text="Seed template waiting period 48 months.",
+                page=1,
+                clause_type="waiting_period",
+                source="seed_template",
+                keywords="waiting period seed",
+                simple_explanation={},
+            )
+        )
+        db.commit()
+
+    ask_a = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "What is the room rent?", "language": "en"},
+    ).json()
+    assert ask_a["grounded"] is True
+    assert len(ask_a["citations"]) == 1  # template answer cites only the quoted clause
+    cit_a = ask_a["citations"][0]
+    assert cit_a["document_id"] == doc_a_id
+    assert cit_a["document_name"] == "base-policy.pdf"
+    assert cit_a["source"] == "parsed_pdf"
+    assert cit_a["clause_type"] in {"limit", "general", "coverage"}
+    assert "5,000" in cit_a["quote"]
+
+    ask_b = client.post(
+        f"/api/claims/{claim_id}/policy/ask",
+        headers=senior_headers,
+        json={"question": "What is the waiting period for pre-existing diseases?", "language": "en"},
+    ).json()
+    assert ask_b["grounded"] is True
+    cit_b = ask_b["citations"][0]
+    assert cit_b["document_id"] == doc_b_id
+    assert cit_b["document_name"] == "rider-policy.pdf"
+    assert cit_b["source"] == "parsed_pdf"
+    assert "36 month" in cit_b["quote"]
+
+    # Legacy fallback: when no parsed_pdf clauses exist, seed_template / legacy clauses are retrieved
+    with SessionLocal() as db:
+        senior = db.scalar(select(User).where(User.role == "senior"))
+        legacy_claim = Claim(
+            reference="SAH-2026-9923",
+            senior_id=senior.id,
+            title="Legacy Policy Fallback Test",
+            status="in_progress",
+            stage=2,
+            language="en",
+            source="guided",
+        )
+        db.add(legacy_claim)
+        db.flush()
+        db.add(
+            PolicyClause(
+                claim_id=legacy_claim.id,
+                document_id=None,
+                section="5.1",
+                heading="Legacy Waiting Period",
+                text="Legacy waiting period of 24 months applies.",
+                page=2,
+                clause_type="waiting_period",
+                source="seed_template",
+                keywords="waiting period legacy",
+                simple_explanation={},
+            )
+        )
+        db.commit()
+        db.refresh(legacy_claim)
+
+        from app.services.retrieval import retrieve_policy_clauses
+
+        legacy_res = retrieve_policy_clauses(db, legacy_claim, "What is the waiting period?")
+        assert len(legacy_res) == 1
+        assert legacy_res[0]["source"] == "seed_template"
+        assert legacy_res[0]["document_id"] is None
+
+        db.delete(legacy_claim)
+        db.commit()
+
+
+def test_cross_claim_policy_ask_isolation(client, caregiver_headers, new_claim):
+    resp = client.post(
+        f"/api/claims/{new_claim['id']}/policy/ask",
+        headers=caregiver_headers,
+        json={"question": "What is covered?", "language": "en"},
+    )
+    assert resp.status_code == 403
+
+
+def test_sie_score_mixed_malformed_and_stable_ordering(monkeypatch):
+    from app.services.retrieval import rerank_policy_results
+    from app.services.sie import SIEClient
+
+    # 1. SIEClient.score handles mixed, null, malformed, bool, NaN, and stable ties
+    client_sie = SIEClient()
+    client_sie.api_key = "test-key"
+
+    def fake_post(_path, _body):
+        return {
+            "scores": [
+                {"id": "null_score", "score": None, "rank": 2},
+                {"id": "bad_str", "score": "not-a-number", "rank": 1},
+                {"id": "bool_score", "score": True},
+                {"id": "nan_score", "score": float("nan")},
+                {"id": "neg_score", "score": -1.2},
+                {"id": "tie_first", "score": 1.5},
+                {"id": "tie_second", "score": 1.5},
+                {"id": "top_score", "score": 2.8},
+            ]
+        }
+
+    monkeypatch.setattr(client_sie, "_post", fake_post)
+    parsed = client_sie.score("query", [{"id": "x", "text": "y"}])
+    assert [e["id"] for e in parsed] == [
+        "top_score",
+        "tie_first",
+        "tie_second",
+        "neg_score",
+        "bad_str",
+        "null_score",
+        "bool_score",
+        "nan_score",
+    ]
+    assert parsed[4]["score"] is None
+    assert parsed[5]["score"] is None
+    assert parsed[6]["score"] is None
+    assert parsed[7]["score"] is None
+
+    # 2. rerank_policy_results sorts mixed scores, drops negative/unscored tails when top > 0
+    candidates = [
+        {"id": "c1", "heading": "H1", "text": "Text 1", "score": 3.0},
+        {"id": "c2", "heading": "H2", "text": "Text 2", "score": 3.0},
+        {"id": "c3", "heading": "H3", "text": "Text 3", "score": 2.5},
+        {"id": "c4", "heading": "H4", "text": "Text 4", "score": 2.2},
+    ]
+
+    class _MixedSIE:
+        is_configured = True
+
+        def score(self, _query, _items):
+            return [
+                {"id": "c4", "score": None, "rank": 1},
+                {"id": "c3", "score": -0.8},
+                {"id": "c1", "score": 1.2},
+                {"id": "c2", "score": 2.4},
+            ]
+
+    monkeypatch.setattr("app.services.retrieval.sie_client", _MixedSIE())
+    reranked, method = rerank_policy_results("query", candidates, top_k=4)
+    assert method == "sie_rerank"
+    assert [c["id"] for c in reranked] == ["c2", "c1"]
+
+    # 3. Rank-only results preserve rank order without fabricating rerank_score
+    class _RankOnlySIE:
+        is_configured = True
+
+        def score(self, _query, _items):
+            return [
+                {"id": "c2", "rank": 2},
+                {"id": "c1", "rank": 1},
+            ]
+
+    monkeypatch.setattr("app.services.retrieval.sie_client", _RankOnlySIE())
+    reranked_rank, _ = rerank_policy_results("query", candidates)
+    assert [c["id"] for c in reranked_rank] == ["c1", "c2"]
+    assert all("rerank_score" not in c for c in reranked_rank)
+
+
+def test_intent_boost_cannot_rescue_weak_substring_match():
+    with SessionLocal() as db:
+        senior = db.scalar(select(User).where(User.role == "senior"))
+        claim = Claim(
+            reference="SAH-2026-9924",
+            senior_id=senior.id,
+            title="Intent Gate Isolation Test",
+            status="in_progress",
+            stage=2,
+            language="en",
+            source="guided",
+        )
+        db.add(claim)
+        db.flush()
+        doc = Document(
+            claim_id=claim.id,
+            uploaded_by_id=senior.id,
+            uploaded_by_role="senior",
+            doc_type="policy",
+            original_filename="gate-policy.pdf",
+            stored_path="gate-policy.pdf",
+            mime_type="application/pdf",
+            status="processed",
+            quality="good",
+            is_synthetic=False,
+        )
+        db.add(doc)
+        db.flush()
+
+        # Strong relevant clause (cataract + waiting + period -> high base score)
+        relevant = PolicyClause(
+            claim_id=claim.id,
+            document_id=doc.id,
+            section="5.1",
+            heading="Cataract Coverage",
+            text="Cataract surgery is covered after the initial period.",
+            page=1,
+            clause_type="coverage",
+            source="parsed_pdf",
+            keywords="cataract surgery covered",
+            simple_explanation={},
+        )
+        # Weak waiting_period clause with ONLY a 0.35 substring match ("cataracts" contains "cataract")
+        weak_waiting = PolicyClause(
+            claim_id=claim.id,
+            document_id=doc.id,
+            section="5.9",
+            heading="Unrelated Clause",
+            text="Special riders apply to cataracts.",
+            page=9,
+            clause_type="waiting_period",
+            source="parsed_pdf",
+            keywords="riders",
+            simple_explanation={},
+        )
+        db.add_all([relevant, weak_waiting])
+        db.commit()
+        db.refresh(claim)
+
+        from app.services.retrieval import retrieve_policy_clauses
+
+        # Query triggers waiting_period intent (+1.2), but weak_waiting only has base_score=0.35 < 1.0
+        results = retrieve_policy_clauses(db, claim, "What is the waiting period for cataract?")
+        assert [r["section"] for r in results] == ["5.1"]
+
+        db.delete(claim)
+        db.commit()
+
+
+def test_llm_prompt_includes_document_provenance_and_conflict_guidance(monkeypatch):
+    from app.services.llm import build_policy_prompt, generate_policy_answer
+
+    clauses = [
+        {
+            "id": "cl-1",
+            "document_id": "doc-a",
+            "document_name": "base-policy.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent",
+            "page": 4,
+            "text": "Room rent is payable up to Rs. 5,000 per day.",
+        },
+        {
+            "id": "cl-2",
+            "document_id": "doc-b",
+            "document_name": "rider-policy.pdf",
+            "clause_type": "limit",
+            "section": "3.1",
+            "heading": "Room Rent",
+            "page": 2,
+            "text": "Room rent is payable up to Rs. 8,000 per day.",
+        },
+    ]
+
+    prompt = build_policy_prompt("What is the room rent limit?", clauses, "en")
+    assert "Document: base-policy.pdf | document_id: doc-a | clause_type: limit | Section 3.1, page 4" in prompt
+    assert "Document: rider-policy.pdf | document_id: doc-b | clause_type: limit | Section 3.1, page 2" in prompt
+    assert "Do not assume that the newest document is authoritative" in prompt
+    assert "do not silently merge conflicting clauses" in prompt
+
+    captured: list[str] = []
+
+    def fake_chat(messages, **_kwargs):
+        captured.append(messages[-1]["content"])
+        return "base-policy.pdf states Rs. 5,000 per day while rider-policy.pdf states Rs. 8,000 per day (Section 3.1)."
+
+    monkeypatch.setattr("app.services.llm._chat", fake_chat)
+    res = generate_policy_answer("What is the room rent limit?", clauses, "en", has_policy=True)
+    assert res["grounded"] is True
+    assert res["provider"] == "openai"
+    assert len(captured) == 1
+    assert "base-policy.pdf" in captured[0] and "rider-policy.pdf" in captured[0]
