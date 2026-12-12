@@ -326,7 +326,14 @@ class SahaaraOrchestrator:
         reranked, rerank_method = self.rerank_policy_results(question, candidates)
         result = self.generate_simple_explanation(question, reranked, language, has_policy)
         grounded = bool(result["grounded"]) and not result.get("refused_guarantee")
-        cited_clauses = reranked[:1] if result.get("provider") == "demo_template" else reranked
+        cited_ids = result.get("cited_clause_ids")
+        if isinstance(cited_ids, list):
+            id_set = set(cited_ids)
+            cited_clauses = [c for c in reranked if c["id"] in id_set]
+        elif result.get("provider") == "demo_template":
+            cited_clauses = reranked[:1]
+        else:
+            cited_clauses = []
         citations = retrieval.build_citations(cited_clauses) if grounded else []
         confidence = retrieval.confidence_from(cited_clauses) if grounded and cited_clauses else 0.0
 

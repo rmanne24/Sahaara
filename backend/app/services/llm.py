@@ -7,7 +7,9 @@ refused in every language.
 """
 from __future__ import annotations
 
+import json
 import logging
+import math
 import re
 
 import httpx
@@ -138,6 +140,383 @@ def _template_answer(question: str, clauses: list[dict], language: str) -> str:
     return "\n".join(lines)
 
 
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+_STOPWORDS = {
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "being", "to", "of",
+    "and", "or", "in", "on", "at", "for", "with", "from", "by", "as", "that", "this",
+    "it", "its", "under", "policy", "clause", "section", "page", "document", "per",
+    "up", "only", "insurer", "claim", "will", "can", "may", "shall", "has", "have",
+    "had", "not", "no", "if", "your", "you", "which", "Rs", "rs", "inr",
+}
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", text.lower())
+        if len(tok) >= 3 and tok not in _STOPWORDS and not tok.isdigit()
+    }
+
+
+def _extract_numbers(text: str, *, strip_refs: bool = False) -> set[str]:
+    cleaned = text
+    if strip_refs:
+        cleaned = re.sub(r"\b(?:section|clause|page)\s+\d+(?:\.\d+)*\b", " ", cleaned, flags=re.I)
+    nums: set[str] = set()
+    for match in re.findall(r"\d+(?:,\d+)*(?:\.\d+)?", cleaned):
+        normalized = match.replace(",", "")
+        if "." in normalized:
+            normalized = normalized.rstrip("0").rstrip(".") or "0"
+        nums.add(normalized)
+    return nums
+
+
+def _has_exclusion_cue(text: str) -> bool:
+    lowered = text.lower()
+    return any(
+        re.search(p, lowered)
+        for p in (
+            r"\bexclud(?:e|ed|es|ing)\b",
+            r"\bexclusion(?:s)?\b",
+            r"\bnot\s+(?:covered|payable|eligible|included)\b",
+            r"\bdisallowed\b",
+            r"\bshall\s+not\s+be\b",
+            r"\bno\s+coverage\b",
+        )
+    )
+
+
+def _strip_negated_coverage_phrases(text: str) -> str:
+    return re.sub(
+        r"\b(?:not|never|no|neither|nor|without)\s+(?:be\s+)?(?:covered|payable|eligible|included|reimbursed|reimbursable|coverage)\b",
+        " ",
+        text.lower(),
+    )
+
+
+def _has_coverage_cue(text: str) -> bool:
+    cleaned = _strip_negated_coverage_phrases(text)
+    return any(
+        re.search(p, cleaned)
+        for p in (
+            r"\b(?:is|are|be)\s+(?:covered|payable|eligible|included|reimbursed)\b",
+            r"\bcover(?:s|ed|age)?\b",
+            r"\bpayable\b",
+            r"\breimburs(?:e|ed|able|ement)\b",
+            r"\bincluded\b",
+        )
+    )
+
+
+def _has_condition_cue(text: str) -> bool:
+    lowered = text.lower()
+    return any(
+        re.search(p, lowered)
+        for p in (
+            r"\bprovided\s+(?:that|they)\b",
+            r"\bsubject\s+to\b",
+            r"\bcondition(?:s)?\b",
+            r"\bunless\b",
+            r"\bpre[-\s]?authori[sz](?:ed|ation)\b",
+            r"\bintimation\b",
+            r"\bwithin\s+\d+\b",
+        )
+    )
+
+
+_GENERIC_HEADING_TOKENS = {
+    "limit", "limits", "charge", "charges", "expense", "expenses", "benefit", "benefits",
+    "period", "periods", "coverage", "exclusion", "exclusions", "condition", "conditions",
+    "general", "clause", "clauses", "policy", "day", "days", "month", "months",
+}
+
+
+def _detect_conflict(clauses: list[dict]) -> bool:
+    """Return True only when different documents contradict on the same benefit/topic."""
+    by_doc = [c for c in clauses if c.get("document_id")]
+    if len({c["document_id"] for c in by_doc}) < 2:
+        return False
+    for i, a in enumerate(by_doc):
+        for b in by_doc[i + 1 :]:
+            if a["document_id"] == b["document_id"]:
+                continue
+            a_head = _content_tokens(a.get("heading", "")) - _GENERIC_HEADING_TOKENS
+            b_head = _content_tokens(b.get("heading", "")) - _GENERIC_HEADING_TOKENS
+            # If both headings name distinct benefits with zero overlap, they are not conflicting
+            if a_head and b_head and not (a_head & b_head):
+                continue
+
+            same_section = bool(a.get("section") and a.get("section") == b.get("section"))
+            same_type = (
+                a.get("clause_type") not in (None, "general")
+                and a.get("clause_type") == b.get("clause_type")
+            )
+            a_tokens = _content_tokens(f"{a.get('heading', '')} {a.get('text', '')}") - _GENERIC_HEADING_TOKENS
+            b_tokens = _content_tokens(f"{b.get('heading', '')} {b.get('text', '')}") - _GENERIC_HEADING_TOKENS
+            shared = a_tokens & b_tokens
+            if not (same_section or (same_type and len(shared) >= 2) or (a_head & b_head and len(shared) >= 2)):
+                continue
+            nums_a = _extract_numbers(a.get("text", ""), strip_refs=True)
+            nums_b = _extract_numbers(b.get("text", ""), strip_refs=True)
+            if nums_a and nums_b and nums_a != nums_b:
+                return True
+            if _has_exclusion_cue(a.get("text", "")) != _has_exclusion_cue(b.get("text", "")):
+                return True
+    return False
+
+
+def _parse_structured_response(raw: str) -> dict | None:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    status = parsed.get("status")
+    answer = parsed.get("answer")
+    claims = parsed.get("claims")
+    if status not in {"supported", "not_found", "conflict"}:
+        return None
+    if not isinstance(answer, str) or not answer.strip():
+        return None
+    if claims is None:
+        claims = []
+    if not isinstance(claims, list):
+        return None
+    return {"status": status, "answer": answer.strip(), "claims": claims}
+
+
+_HEDGING_PATTERNS = (
+    r"\bcould not find\b",
+    r"\bnot found in\b",
+    r"\bnot mentioned in\b",
+    r"\bcannot determine\b",
+    r"\bno information\b",
+    r"\bdoes not (?:mention|state|specify)\b",
+)
+
+
+def verify_policy_answer(
+    raw_response: str, clauses: list[dict], language: str
+) -> dict:
+    """Conservatively verify a structured LLM policy response against retrieved clauses."""
+    parsed = _parse_structured_response(raw_response)
+    if parsed is None:
+        return {
+            "answer": NOT_FOUND.get(language, NOT_FOUND["en"]),
+            "grounded": False,
+            "refused_guarantee": False,
+            "provider": "openai_unverified",
+            "verification_status": "malformed_json",
+            "cited_clause_ids": [],
+        }
+
+    status = parsed["status"]
+    answer = parsed["answer"]
+    if status == "not_found":
+        return {
+            "answer": NOT_FOUND.get(language, NOT_FOUND["en"]),
+            "grounded": False,
+            "refused_guarantee": False,
+            "provider": "openai",
+            "verification_status": "not_found",
+            "cited_clause_ids": [],
+        }
+
+    # For non-English answers, translation fidelity against English policy clauses
+    # cannot be deterministically verified without another LLM; fail closed.
+    if language != "en":
+        return _unverified_result(language, "non_english_unverified")
+
+    if status == "supported" and any(re.search(p, answer.lower()) for p in _HEDGING_PATTERNS):
+        return {
+            "answer": NOT_FOUND.get(language, NOT_FOUND["en"]),
+            "grounded": False,
+            "refused_guarantee": False,
+            "provider": "openai_unverified",
+            "verification_status": "hedged_supported",
+            "cited_clause_ids": [],
+        }
+
+    claims = parsed["claims"]
+    if not claims:
+        return {
+            "answer": NOT_FOUND.get(language, NOT_FOUND["en"]),
+            "grounded": False,
+            "refused_guarantee": False,
+            "provider": "openai_unverified",
+            "verification_status": "missing_claims",
+            "cited_clause_ids": [],
+        }
+
+    by_id = {c["id"]: c for c in clauses if c.get("id")}
+    cited_ids: list[str] = []
+    all_quote_texts: list[str] = []
+
+    for claim in claims:
+        if not isinstance(claim, dict):
+            return _unverified_result(language, "invalid_claim_shape")
+        statement = claim.get("statement")
+        if not isinstance(statement, str) or not statement.strip():
+            return _unverified_result(language, "empty_statement")
+
+        raw_ids = claim.get("clause_ids")
+        if raw_ids is None and isinstance(claim.get("clause_id"), str):
+            raw_ids = [claim["clause_id"]]
+        raw_quotes = claim.get("quotes")
+        if raw_quotes is None and isinstance(claim.get("quote"), str):
+            raw_quotes = [claim["quote"]]
+
+        if not isinstance(raw_ids, list) or not raw_ids or not isinstance(raw_quotes, list) or not raw_quotes:
+            return _unverified_result(language, "missing_evidence_refs")
+
+        referenced_clauses: list[dict] = []
+        for cid in raw_ids:
+            if not isinstance(cid, str) or cid not in by_id:
+                return _unverified_result(language, "unknown_clause_id")
+            referenced_clauses.append(by_id[cid])
+            if cid not in cited_ids:
+                cited_ids.append(cid)
+
+        norm_clause_texts = [_normalize_ws(c.get("text", "")) for c in referenced_clauses]
+        verified_quotes: list[str] = []
+        for q in raw_quotes:
+            if not isinstance(q, str):
+                return _unverified_result(language, "invalid_quote_type")
+            nq = _normalize_ws(q)
+            if not nq:
+                return _unverified_result(language, "empty_quote")
+            matched_clause = next(
+                (ct for ct in norm_clause_texts if nq in ct and (len(nq) >= 10 or nq == ct)),
+                None,
+            )
+            if matched_clause is None:
+                return _unverified_result(language, "quote_mismatch")
+            verified_quotes.append(nq)
+            all_quote_texts.append(nq)
+
+        combined_quote = " ".join(verified_quotes)
+        stmt_nums = _extract_numbers(statement, strip_refs=True)
+        quote_nums = _extract_numbers(combined_quote, strip_refs=True)
+        if not stmt_nums.issubset(quote_nums):
+            return _unverified_result(language, "unsupported_number_in_claim")
+
+        if _has_exclusion_cue(statement) and not (
+            _has_exclusion_cue(combined_quote)
+            or any(c.get("clause_type") == "exclusion" for c in referenced_clauses)
+        ):
+            return _unverified_result(language, "unsupported_exclusion")
+
+        if _has_coverage_cue(statement) and not _has_exclusion_cue(statement):
+            if not _has_coverage_cue(combined_quote) or all(
+                c.get("clause_type") == "exclusion" for c in referenced_clauses
+            ):
+                return _unverified_result(language, "unsupported_coverage")
+
+        if _has_condition_cue(statement) and not any(
+            _has_condition_cue(c.get("text", "")) or c.get("clause_type") == "condition"
+            for c in referenced_clauses
+        ):
+            return _unverified_result(language, "unsupported_condition")
+
+        stmt_tokens = _content_tokens(statement)
+        evidence_tokens = _content_tokens(
+            combined_quote + " " + " ".join(c.get("heading", "") for c in referenced_clauses)
+        )
+        if stmt_tokens:
+            overlap = len(stmt_tokens & evidence_tokens)
+            min_overlap = min(len(stmt_tokens), max(1, math.ceil(len(stmt_tokens) * 0.4)))
+            if overlap < min_overlap:
+                return _unverified_result(language, "unrelated_claim_to_quote")
+
+    cited_clauses = [by_id[cid] for cid in cited_ids]
+    evidence_pool = " ".join(
+        f"{c.get('text', '')} {(c.get('simple') or {}).get(language, '')}" for c in cited_clauses
+    )
+    answer_nums = _extract_numbers(answer, strip_refs=True)
+    evidence_nums = _extract_numbers(evidence_pool, strip_refs=True)
+    if not answer_nums.issubset(evidence_nums):
+        return _unverified_result(language, "unsupported_number_in_answer")
+
+    # Verify the complete final answer itself against cited evidence
+    if _has_exclusion_cue(answer) and not any(
+        _has_exclusion_cue(c.get("text", "")) or c.get("clause_type") == "exclusion"
+        for c in cited_clauses
+    ):
+        return _unverified_result(language, "unsupported_exclusion_in_answer")
+
+    if _has_coverage_cue(answer) and not _has_exclusion_cue(answer):
+        if not any(_has_coverage_cue(c.get("text", "")) for c in cited_clauses) or all(
+            c.get("clause_type") == "exclusion" for c in cited_clauses
+        ):
+            return _unverified_result(language, "unsupported_coverage_in_answer")
+
+    if _has_condition_cue(answer) and not any(
+        _has_condition_cue(c.get("text", "")) or c.get("clause_type") == "condition"
+        for c in cited_clauses
+    ):
+        return _unverified_result(language, "unsupported_condition_in_answer")
+
+    safe_answer_connectives = {
+        "states", "state", "says", "while", "however", "also", "please", "verify",
+        "confirm", "check", "applicable", "wording", "unclear", "decides", "claims",
+        "reader", "pdf", "both", "conflict", "conflicting", "ambiguity", "different",
+        "differing", "between", "sets", "applies", "apply",
+    }
+    verified_pool_tokens = _content_tokens(
+        evidence_pool
+        + " "
+        + " ".join(c.get("heading", "") for c in cited_clauses)
+        + " "
+        + " ".join(c.get("document_name") or "" for c in cited_clauses)
+        + " "
+        + " ".join(
+            c.get("statement", "") for c in claims if isinstance(c, dict) and isinstance(c.get("statement"), str)
+        )
+    )
+    answer_tokens = _content_tokens(answer) - safe_answer_connectives
+    unsupported_answer_tokens = answer_tokens - verified_pool_tokens
+    if unsupported_answer_tokens:
+        return _unverified_result(language, "unsupported_facts_in_answer")
+
+    if _detect_conflict(clauses) and status != "conflict":
+        return _unverified_result(language, "unacknowledged_conflict")
+
+    if status == "conflict":
+        if not _detect_conflict(cited_clauses):
+            return _unverified_result(language, "no_actual_conflict")
+        doc_names = {c.get("document_name") for c in cited_clauses if c.get("document_name")}
+        if len(doc_names) < 2 or not all(name in answer for name in doc_names):
+            return _unverified_result(language, "conflict_missing_document_names")
+
+    return {
+        "answer": answer,
+        "grounded": True,
+        "refused_guarantee": False,
+        "provider": "openai",
+        "verification_status": status,
+        "cited_clause_ids": cited_ids,
+    }
+
+
+def _unverified_result(language: str, reason: str) -> dict:
+    return {
+        "answer": NOT_FOUND.get(language, NOT_FOUND["en"]),
+        "grounded": False,
+        "refused_guarantee": False,
+        "provider": "openai_unverified",
+        "verification_status": reason,
+        "cited_clause_ids": [],
+    }
+
+
 def build_policy_prompt(question: str, clauses: list[dict], language: str) -> str:
     blocks: list[str] = []
     for c in clauses:
@@ -145,8 +524,9 @@ def build_policy_prompt(question: str, clauses: list[dict], language: str) -> st
         doc_id = c.get("document_id") or "legacy"
         clause_type = c.get("clause_type") or "general"
         blocks.append(
-            f"[Document: {doc_name} | document_id: {doc_id} | clause_type: {clause_type} | "
-            f"Section {c['section']}, page {c['page']}] {c['heading']}: {c['text']}"
+            f"[clause_id: {c['id']} | Document: {doc_name} | document_id: {doc_id} | "
+            f"clause_type: {clause_type} | Section {c['section']}, page {c['page']}] "
+            f"{c['heading']}: {c['text']}"
         )
     context = "\n\n".join(blocks)
     return (
@@ -156,12 +536,15 @@ def build_policy_prompt(question: str, clauses: list[dict], language: str) -> st
         "Different uploaded documents may represent different policy versions, riders, addenda, "
         "or other documents. Do not assume that the newest document is authoritative, and do not "
         "silently merge conflicting clauses. If documents conflict and their relationship cannot "
-        "be established from the text, explain the ambiguity with each document name and ask the "
-        "user to verify the applicable policy wording. "
-        "Answer in at most five short sentences, mention the section number, then add one line "
-        "reminding the reader that only the insurer decides claims. Ask the user to confirm "
-        "anything unclear with the insurer.\n\n"
-        f"Policy clauses:\n{context}\n\nQuestion: {question}\nAnswer:"
+        "be established from the text, set status to \"conflict\", explain the ambiguity with each "
+        "document name, and ask the user to verify the applicable policy wording. "
+        "If the provided clauses do not answer the question, set status to \"not_found\" with claims=[]. "
+        "Return ONLY valid JSON matching:\n"
+        '{"status": "supported"|"not_found"|"conflict", "answer": "...", '
+        '"claims": [{"statement": "...", "clause_ids": ["..."], "quotes": ["exact verbatim quote"]}]}\n'
+        "In answer, write at most five short sentences, mention the section number, then add one line "
+        "reminding the reader that only the insurer decides claims.\n\n"
+        f"Policy clauses:\n{context}\n\nQuestion: {question}"
     )
 
 
@@ -192,24 +575,29 @@ def generate_policy_answer(
         }
 
     prompt = build_policy_prompt(question, clauses, language)
-    answer = _chat(
+    raw = _chat(
         [
             {"role": "system", "content": "You are Sahaara, a careful, warm claims companion."},
             {"role": "user", "content": prompt},
         ]
     )
-    if answer:
+    if raw:
+        return verify_policy_answer(raw, clauses, language)
+
+    top = clauses[0]
+    if not (top.get("id") and _normalize_ws(top.get("text", "")) and top.get("section")):
         return {
-            "answer": answer,
-            "grounded": True,
+            "answer": NOT_FOUND.get(language, NOT_FOUND["en"]),
+            "grounded": False,
             "refused_guarantee": False,
-            "provider": "openai",
+            "provider": "demo",
         }
     return {
         "answer": _template_answer(question, clauses, language),
         "grounded": True,
         "refused_guarantee": False,
         "provider": "demo_template",
+        "cited_clause_ids": [top["id"]],
     }
 
 
