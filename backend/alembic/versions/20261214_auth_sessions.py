@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 
 revision: str = "20261214_auth"
-down_revision: str | None = "dcf171e95059"
+down_revision: str | None = "a4c9e21b7d10"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

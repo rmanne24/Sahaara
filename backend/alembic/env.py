@@ -17,7 +17,8 @@ from app.db.base import Base  # noqa: E402
 from app import models  # noqa: E402,F401  (registers every table on the metadata)
 
 config = context.config
-database_url = os.environ.get("DATABASE_URL") or settings.DATABASE_URL
+raw_url = os.environ.get("DATABASE_URL") or settings.DATABASE_URL
+database_url = settings._normalise_database_url(raw_url)
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 if config.config_file_name is not None:
