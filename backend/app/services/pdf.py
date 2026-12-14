@@ -46,6 +46,7 @@ def _safe(value: object) -> str:
     text = text.replace("₹", "Rs. ").replace("\u2014", "-").replace("\u2013", "-")
     text = text.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
     text = re.sub(r"[^\x00-\xFF]", "", text)
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     return text.strip()
 
 

@@ -112,3 +112,41 @@ for router in (
     demo.router,
 ):
     app.include_router(router, prefix=settings.API_PREFIX)
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    Base.metadata.create_all(bind=engine)
+    if not settings.is_sqlite:
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "auth_provider VARCHAR(20) NOT NULL DEFAULT 'demo'"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "google_sub VARCHAR(255)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "ix_users_google_sub ON users (google_sub)"
+                    )
+                )
+        except Exception:  # noqa: BLE001
+            logging.getLogger("sahaara").exception("Startup schema compatibility check failed")
+    if settings.APP_ENV != "test":
+        try:
+            from app.db.session import SessionLocal
+            from app.scripts.seed import ensure_seeded, restore_missing_documents
+
+            with SessionLocal() as db:
+                ensure_seeded(db)
+                restore_missing_documents(db)
+        except Exception:  # noqa: BLE001
+            logging.getLogger("sahaara").exception("Startup seed/restore failed")

@@ -8,6 +8,7 @@ from app.models.models import (
     ExtractedField,
     PolicyClause,
     User,
+    UserSession,
     new_id,
     utcnow,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "ExtractedField",
     "PolicyClause",
     "User",
+    "UserSession",
     "new_id",
     "utcnow",
 ]

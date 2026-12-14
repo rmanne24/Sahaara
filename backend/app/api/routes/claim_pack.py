@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_user
@@ -13,6 +13,7 @@ from app.orchestrator import orchestrator
 from app.schemas import ClaimPackRequest
 from app.serializers import claim_dict, pack_dict
 from app.services.permissions import claim_for_user
+from app.services.storage import is_remote_path, read_stored_bytes
 
 router = APIRouter(tags=["claim-pack"])
 
@@ -80,18 +81,32 @@ def download_pack(
     inline: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> FileResponse:
+):
     pack = db.get(ClaimPackVersion, pack_id)
     if not pack:
         raise HTTPException(status_code=404, detail="Claim pack not found")
     claim = claim_for_user(db, pack.claim_id, user, "view_documents")
+    filename = f"Sahaara-claim-pack-{claim.reference}-v{pack.version}.pdf"
+    disposition = "inline" if inline else "attachment"
+    if is_remote_path(pack.file_path):
+        content = read_stored_bytes(pack.file_path)
+        if content is None:
+            raise HTTPException(status_code=404, detail="The generated PDF is no longer available.")
+        return Response(
+            content=content,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'{disposition}; filename="{filename}"',
+                "X-Sahaara-Status": "DRAFT-NOT-SUBMITTED",
+            },
+        )
     path = Path(pack.file_path)
     if not path.exists():
         raise HTTPException(status_code=404, detail="The generated PDF is no longer available.")
     return FileResponse(
         path,
         media_type="application/pdf",
-        filename=f"Sahaara-claim-pack-{claim.reference}-v{pack.version}.pdf",
-        content_disposition_type="inline" if inline else "attachment",
+        filename=filename,
+        content_disposition_type=disposition,
         headers={"X-Sahaara-Status": "DRAFT-NOT-SUBMITTED"},
     )

@@ -327,13 +327,18 @@ async function request<T>(
     } catch {
       /* keep fallback message */
     }
-    if (response.status === 401 && !path.includes('login')) {
+    if (response.status === 401 && !path.includes('login') && !path.includes('logout')) {
       localStorage.removeItem('sahaara.token')
       localStorage.removeItem('sahaara.user')
+      window.dispatchEvent(new CustomEvent('sahaara:unauthorized'))
     }
     throw new ApiError(response.status, message)
   }
   if (response.status === 204) return undefined as T
+  const contentType = response.headers.get('content-type') || ''
+  if (!contentType.includes('application/json')) {
+    throw new ApiError(502, 'Unexpected response from the Sahaara API server.')
+  }
   return (await response.json()) as T
 }
 
@@ -350,6 +355,10 @@ export const api = {
     request<Session>('/api/auth/google', {
       method: 'POST',
       body: JSON.stringify({ credential }),
+    }),
+  logout: () =>
+    request<{ logged_out: boolean }>('/api/auth/logout', {
+      method: 'POST',
     }),
   demoGuide: () => request<DemoGuide>('/api/demo/guide'),
   me: () => request<User>('/api/auth/me'),
@@ -482,10 +491,10 @@ export const api = {
     request<{ events: ActivityEvent[] }>(`/api/claims/${claimId}/activity`),
 
   packs: (claimId: string) => request<{ packs: ClaimPack[] }>(`/api/claims/${claimId}/claim-packs`),
-  createPack: (claimId: string, confirm = true) =>
+  createPack: (claimId: string, confirm = true, language: Lang = 'en') =>
     request<{ pack: ClaimPack; claim: Claim; readiness: Readiness }>(
       `/api/claims/${claimId}/claim-pack`,
-      { method: 'POST', body: JSON.stringify({ confirm, language: 'en' }) },
+      { method: 'POST', body: JSON.stringify({ confirm, language }) },
     ),
   pack: (id: string) => request<ClaimPack>(`/api/claim-packs/${id}`),
   packUrl: (pack: ClaimPack, inline = false) =>

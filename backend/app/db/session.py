@@ -1,22 +1,21 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import os
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
 
-connect_args: dict = {}
+engine_kwargs: dict = {"pool_pre_ping": True, "future": True}
 if settings.is_sqlite:
-    connect_args = {"check_same_thread": False}
+    engine_kwargs["connect_args"] = {"check_same_thread": False}
+elif os.environ.get("VERCEL"):
+    engine_kwargs["poolclass"] = NullPool
 
-engine = create_engine(
-    settings.DATABASE_URL,
-    connect_args=connect_args,
-    pool_pre_ping=True,
-    future=True,
-)
+engine = create_engine(settings.DATABASE_URL, **engine_kwargs)
 
 if settings.is_sqlite:
 

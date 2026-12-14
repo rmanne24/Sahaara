@@ -1,7 +1,11 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 
+from app.core.config import settings
+from app.core.security import get_optional_user
+from app.models import User
 from app.orchestrator import orchestrator
 from app.services.nlu import DEMO_TRANSCRIPTS
 from app.services.sie import sie_client
@@ -16,7 +20,10 @@ async def transcribe(
     audio: UploadFile | None = File(default=None),
     language: str = Form(default="en"),
     provider: str | None = Form(default=None),
+    user: User | None = Depends(get_optional_user),
 ) -> dict:
+    if settings.APP_ENV == "production" and user is None:
+        raise HTTPException(status_code=401, detail="Sign in to use voice transcription.")
     content = b""
     filename = "voice-note.webm"
     if audio is not None:
@@ -27,7 +34,9 @@ async def transcribe(
         if not content:
             raise HTTPException(status_code=400, detail="The recording was empty. Please try again.")
 
-    result = orchestrator.transcribe_voice(content, filename, language, provider)
+    result = await run_in_threadpool(
+        orchestrator.transcribe_voice, content, filename, language, provider
+    )
     result["demo_transcripts"] = DEMO_TRANSCRIPTS
     result["provider_status"] = {
         "sie_configured": sie_client.is_configured,

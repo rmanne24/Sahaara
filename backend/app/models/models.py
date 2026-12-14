@@ -49,12 +49,36 @@ class User(Base, TimestampMixin):
     role: Mapped[str] = mapped_column(String(20), default="senior")  # senior | caregiver
     language: Mapped[str] = mapped_column(String(8), default="en")  # en | te | hi
     phone: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    auth_provider: Mapped[str] = mapped_column(String(20), default="demo")  # demo | google
+    google_sub: Mapped[str | None] = mapped_column(
+        String(255), unique=True, nullable=True, index=True
+    )
     is_demo: Mapped[bool] = mapped_column(Boolean, default=True)
     accessibility: Mapped[dict] = mapped_column(JSON, default=dict)
 
     claims: Mapped[list[Claim]] = relationship(
         back_populates="senior", foreign_keys="Claim.senior_id"
     )
+    sessions: Mapped[list[UserSession]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+
+
+class UserSession(Base):
+    """Server-side session record enabling immediate token revocation on logout."""
+
+    __tablename__ = "user_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    provider: Mapped[str] = mapped_column(String(20), default="demo")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    user: Mapped[User] = relationship(back_populates="sessions")
 
 
 class Claim(Base, TimestampMixin):

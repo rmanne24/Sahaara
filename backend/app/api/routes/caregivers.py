@@ -140,18 +140,23 @@ def approve_caregiver(
 
     caregiver = db.scalar(select(User).where(User.email == link.invited_email))
     if caregiver and caregiver.role != "caregiver":
-        caregiver = None
+        raise HTTPException(
+            status_code=409,
+            detail="This email belongs to an existing senior account and cannot be used as a caregiver.",
+        )
     if not caregiver:
         caregiver = User(
             full_name=link.invited_name,
             email=link.invited_email,
             role="caregiver",
             language=claim.language,
+            is_demo=False,
         )
         db.add(caregiver)
         db.flush()
     link.caregiver_id = caregiver.id
     link.status = "active"
+    link.otp_code = None
     link.consent_given_at = utcnow()
     log_event(
         db, claim, "caregiver_approved",

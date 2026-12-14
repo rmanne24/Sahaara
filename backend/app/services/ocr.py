@@ -16,6 +16,7 @@ from PIL import Image, ImageFilter, ImageStat
 from pypdf import PdfReader
 
 from app.core.config import settings
+from app.services.storage import read_stored_bytes
 
 logger = logging.getLogger("sahaara.ocr")
 
@@ -63,15 +64,15 @@ def tesseract_available() -> bool:
 
 
 def extract_text(path: str, mime_type: str, filename: str = "") -> OCRResult:
-    file_path = Path(path)
-    if not file_path.exists():
+    raw_bytes = read_stored_bytes(path)
+    if raw_bytes is None:
         return OCRResult(
             mode="demo", quality="unreadable", message="The file could not be found."
         )
 
     if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
         try:
-            reader = PdfReader(str(file_path))
+            reader = PdfReader(io.BytesIO(raw_bytes))
             pages = [(page.extract_text() or "").strip() for page in reader.pages]
         except Exception as exc:  # noqa: BLE001
             logger.warning("PDF parse failed: %s", exc)
@@ -105,7 +106,7 @@ def extract_text(path: str, mime_type: str, filename: str = "") -> OCRResult:
 
     # Images ---------------------------------------------------------------
     try:
-        image = Image.open(io.BytesIO(file_path.read_bytes()))
+        image = Image.open(io.BytesIO(raw_bytes))
         image.load()
     except Exception as exc:  # noqa: BLE001
         logger.warning("Image open failed: %s", exc)

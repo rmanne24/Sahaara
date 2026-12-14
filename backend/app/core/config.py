@@ -6,12 +6,16 @@ falls back to a clearly labelled demo adapter instead of failing.
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 from pathlib import Path
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_STORAGE_DIR = (
+    Path("/tmp/sahaara-storage") if os.environ.get("VERCEL") else BASE_DIR / "storage"
+)
 
 
 class Settings(BaseSettings):
@@ -28,8 +32,10 @@ class Settings(BaseSettings):
     #   postgresql+psycopg://sahaara:secret@localhost:5432/sahaara
     # SQLite is the default so the demo runs with zero infrastructure.
     DATABASE_URL: str = f"sqlite:///{(BASE_DIR / 'sahaara.db').as_posix()}"
-    STORAGE_DIR: Path = BASE_DIR / "storage"
-    MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
+    STORAGE_DIR: Path = DEFAULT_STORAGE_DIR
+    BLOB_READ_WRITE_TOKEN: str | None = None
+    ALLOW_DEMO_RESET: bool = False
+    MAX_UPLOAD_BYTES: int = 4 * 1024 * 1024 if os.environ.get("VERCEL") else 10 * 1024 * 1024
     ALLOWED_MIME_TYPES: tuple[str, ...] = (
         "application/pdf",
         "image/png",

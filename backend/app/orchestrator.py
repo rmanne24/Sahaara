@@ -564,7 +564,8 @@ class SahaaraOrchestrator:
             raise ValueError("Claim pack generation must be confirmed before it starts.")
         readiness = self.recalculate(db, claim)
         version = (max([p.version for p in claim.packs], default=0)) + 1
-        output = settings.STORAGE_DIR / "packs" / f"{claim.reference}-v{version}.pdf"
+        filename = f"{claim.reference}-v{version}.pdf"
+        temp_output = settings.STORAGE_DIR / "packs" / filename
 
         citations = [
             {
@@ -579,17 +580,28 @@ class SahaaraOrchestrator:
         build_claim_pack_pdf(
             claim=claim,
             readiness=readiness,
-            output_path=Path(output),
+            output_path=Path(temp_output),
             version=version,
             generated_by=user.full_name,
             citations=citations,
         )
+        from app.services.storage import blob_enabled, save_bytes
+
+        stored_pack_path = str(temp_output)
+        if blob_enabled():
+            stored_pack_path = save_bytes(
+                "packs",
+                Path(temp_output).read_bytes(),
+                ".pdf",
+                content_type="application/pdf",
+                filename=filename,
+            )
 
         pack = ClaimPackVersion(
             claim_id=claim.id,
             version=version,
             status="draft",
-            file_path=str(output),
+            file_path=stored_pack_path,
             readiness_score=float(readiness["score"]),
             readiness_breakdown={"checks": readiness["checks"]},
             summary={

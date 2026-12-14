@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
@@ -16,7 +16,14 @@ from app.serializers import document_dict
 from app.services.activity import log_event
 from app.services.extraction import DOC_TYPES
 from app.services.permissions import claim_for_user
-from app.services.storage import UploadValidationError, delete_stored_file, save_upload, validate_upload
+from app.services.storage import (
+    UploadValidationError,
+    delete_stored_file,
+    is_remote_path,
+    read_stored_bytes,
+    save_upload,
+    validate_upload,
+)
 
 router = APIRouter(tags=["documents"])
 
@@ -53,7 +60,12 @@ async def upload_document(
             raise HTTPException(status_code=403, detail="Cannot replace a document from another claim.")
         old = candidate
 
-    path = save_upload(claim.id, content, extension)
+    path = save_upload(
+        claim.id,
+        content,
+        extension,
+        content_type=file.content_type or "application/octet-stream",
+    )
     document = Document(
         claim_id=claim.id,
         uploaded_by_id=user.id,
@@ -182,12 +194,23 @@ def get_document_file(
     inline: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> FileResponse:
+):
     document, _ = _document_for_user(db, document_id, user)
+    disposition = "inline" if inline else "attachment"
+    if is_remote_path(document.stored_path):
+        content = read_stored_bytes(document.stored_path)
+        if content is None:
+            raise HTTPException(status_code=404, detail="The stored file is no longer available.")
+        return Response(
+            content=content,
+            media_type=document.mime_type,
+            headers={
+                "Content-Disposition": f'{disposition}; filename="{document.original_filename}"'
+            },
+        )
     path = Path(document.stored_path)
     if not path.exists():
         raise HTTPException(status_code=404, detail="The stored file is no longer available.")
-    disposition = "inline" if inline else "attachment"
     return FileResponse(
         path,
         media_type=document.mime_type,

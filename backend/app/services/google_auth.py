@@ -1,26 +1,22 @@
 """Google Identity Services sign-in.
 
-The browser receives a signed ID token from Google and posts it here. The token
-is verified against Google's public tokeninfo endpoint, and its audience must
-match this deployment's client id. Only the public client id is needed on the
-server; there is no client secret because the flow is a browser ID-token flow.
-
-When GOOGLE_CLIENT_ID is empty the endpoint reports that Google sign-in is not
-configured instead of pretending to verify anything.
+The browser receives a signed ID token from Google Identity Services and posts
+it here. The token's cryptographic signature, issuer, audience, and expiry are
+verified locally against Google's public JWKS certificates using `google-auth`.
 """
 from __future__ import annotations
 
 import logging
-import time
 
-import httpx
+from google.auth.exceptions import GoogleAuthError as GoogleLibError
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 
 from app.core.config import settings
 
 logger = logging.getLogger("sahaara.google")
 
-GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
-VALID_GOOGLE_ISSUERS = {"accounts.google.com", "https://accounts.google.com"}
+VALID_GOOGLE_ISSUERS = frozenset({"accounts.google.com", "https://accounts.google.com"})
 
 
 class GoogleAuthError(Exception):
@@ -31,66 +27,62 @@ class GoogleAuthError(Exception):
         self.unavailable = unavailable
 
 
-def _client_id() -> str | None:
-    value = (settings.GOOGLE_CLIENT_ID or "").strip()
-    return value or None
-
-
 def google_configured() -> bool:
-    return bool(_client_id())
+    return bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_ID.strip())
 
 
 def verify_google_id_token(credential: str) -> dict:
     """Return the verified profile for a Google ID token, or raise GoogleAuthError."""
-    client_id = _client_id()
-    if not client_id:
+    if not google_configured():
         raise GoogleAuthError(
             "Google sign-in is not configured on this server.", unavailable=True
         )
-    if not credential or len(credential.strip()) < 20:
+    cleaned = (credential or "").strip()
+    if len(cleaned) < 20:
         raise GoogleAuthError("Google did not return a usable sign-in token.")
 
+    client_id = settings.GOOGLE_CLIENT_ID.strip()  # type: ignore[union-attr]
     try:
-        response = httpx.get(
-            GOOGLE_TOKENINFO_URL,
-            params={"id_token": credential.strip()},
-            timeout=15.0,
+        data = google_id_token.verify_oauth2_token(
+            cleaned,
+            google_requests.Request(),
+            audience=client_id,
         )
-    except httpx.HTTPError as exc:
-        logger.warning("Google token verification failed: %s", type(exc).__name__)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        logger.warning("Google ID token rejected: %s", exc)
+        if "expired" in msg:
+            raise GoogleAuthError(
+                "This Google sign-in has expired. Please try again."
+            ) from exc
+        if "audience" in msg or "wrong recipient" in msg:
+            raise GoogleAuthError(
+                "This Google sign-in was issued for a different application."
+            ) from exc
+        raise GoogleAuthError(
+            "Google could not verify this sign-in. Please try again."
+        ) from exc
+    except GoogleLibError as exc:
+        logger.warning("Google certificate fetch / verification error: %s", exc)
         raise GoogleAuthError(
             "Google sign-in is temporarily unavailable. Please try again.",
             unavailable=True,
         ) from exc
 
-    if response.status_code != 200:
-        raise GoogleAuthError("Google could not verify this sign-in. Please try again.")
+    issuer = str(data.get("iss") or "").strip()
+    if issuer not in VALID_GOOGLE_ISSUERS:
+        raise GoogleAuthError("This Google sign-in has an untrusted issuer.")
 
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise GoogleAuthError("Google could not verify this sign-in. Please try again.") from exc
-
-    if not isinstance(data, dict):
-        raise GoogleAuthError("Google could not verify this sign-in. Please try again.")
-
-    if str(data.get("aud", "")) != client_id:
+    if str(data.get("aud") or "") != client_id:
         raise GoogleAuthError("This Google sign-in was issued for a different application.")
 
-    issuer = str(data.get("iss", "")).strip()
-    if issuer not in VALID_GOOGLE_ISSUERS:
-        raise GoogleAuthError("This Google sign-in was not issued by Google.")
-
-    if str(data.get("email_verified", "")).lower() not in {"true", "1"}:
+    email_verified = data.get("email_verified")
+    if str(email_verified).lower() not in {"true", "1"}:
         raise GoogleAuthError("Your Google email address is not verified.")
 
-    raw_exp = data.get("exp")
-    try:
-        exp_ts = int(float(str(raw_exp)))
-    except (TypeError, ValueError) as exc:
-        raise GoogleAuthError("This Google sign-in has an invalid expiry. Please try again.") from exc
-    if exp_ts <= int(time.time()):
-        raise GoogleAuthError("This Google sign-in has expired. Please try again.")
+    sub = str(data.get("sub") or "").strip()
+    if not sub:
+        raise GoogleAuthError("Google did not share a valid account identifier.")
 
     email = (data.get("email") or "").strip().lower()
     if "@" not in email:
@@ -98,6 +90,7 @@ def verify_google_id_token(credential: str) -> dict:
 
     name = (data.get("name") or "").strip() or email.split("@")[0].replace(".", " ").title()
     return {
+        "sub": sub,
         "email": email,
         "full_name": name[:120],
         "picture": data.get("picture"),

@@ -91,9 +91,16 @@ WALKTHROUGH = [
 def reset_demo_data(db: Session = Depends(get_db)) -> dict:
     """Restore the seeded demonstration to its original state.
 
-    The event log records that a reset happened, and the response returns the
-    demo personas so the UI can offer a fresh sign-in.
+    Disabled in production unless ALLOW_DEMO_RESET=true so unauthenticated callers
+    cannot wipe real user data.
     """
+    from app.core.config import settings
+
+    if settings.APP_ENV == "production" and not settings.ALLOW_DEMO_RESET:
+        raise HTTPException(
+            status_code=403,
+            detail="Demo reset is disabled in production.",
+        )
     result = reset_demo(db)
     return {"reset": True, **result}
 

@@ -80,7 +80,8 @@ def _upload_seed_document(
     mime_type: str,
     at: datetime,
 ) -> Document:
-    stored = save_upload(claim.id, path.read_bytes(), path.suffix)
+    raw_bytes = path.read_bytes()
+    stored = save_upload(claim.id, raw_bytes, path.suffix, content_type=mime_type)
     document = Document(
         claim_id=claim.id,
         uploaded_by_id=actor.id,
@@ -89,7 +90,7 @@ def _upload_seed_document(
         original_filename=path.name,
         stored_path=str(stored),
         mime_type=mime_type,
-        size_bytes=stored.stat().st_size,
+        size_bytes=len(raw_bytes),
         status="uploaded",
         is_synthetic=True,
     )
@@ -375,7 +376,8 @@ def seed_personal_claim(db: Session, senior: User, language: str = "en") -> Clai
         ("investigation_report", docs["investigation_report"], "application/pdf"),
     ]
     for doc_type, path, mime in uploads:
-        stored = save_upload(claim.id, path.read_bytes(), path.suffix)
+        raw_bytes = path.read_bytes()
+        stored = save_upload(claim.id, raw_bytes, path.suffix, content_type=mime)
         document = Document(
             claim_id=claim.id,
             uploaded_by_id=senior.id,
@@ -384,7 +386,7 @@ def seed_personal_claim(db: Session, senior: User, language: str = "en") -> Clai
             original_filename=path.name,
             stored_path=str(stored),
             mime_type=mime,
-            size_bytes=stored.stat().st_size,
+            size_bytes=len(raw_bytes),
             status="uploaded",
             is_synthetic=True,
         )
@@ -427,7 +429,12 @@ def restore_missing_documents(db: Session) -> int:
     regenerated in place without touching claims or extraction results.
     """
     documents = db.scalars(select(Document).where(Document.is_synthetic.is_(True))).all()
-    missing = [document for document in documents if not Path(document.stored_path).exists()]
+    missing = [
+        document
+        for document in documents
+        if not document.stored_path.startswith(("http://", "https://"))
+        and not Path(document.stored_path).exists()
+    ]
     if not missing:
         return 0
 

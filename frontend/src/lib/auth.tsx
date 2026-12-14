@@ -65,6 +65,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void refresh()
   }, [refresh])
 
+  useEffect(() => {
+    const onUnauthorized = () => {
+      localStorage.removeItem('sahaara.token')
+      localStorage.removeItem('sahaara.user')
+      setToken(null)
+      setUser(null)
+    }
+    window.addEventListener('sahaara:unauthorized', onUnauthorized)
+    return () => window.removeEventListener('sahaara:unauthorized', onUnauthorized)
+  }, [])
+
   const login = useCallback(
     async (role: 'senior' | 'caregiver') => {
       const session = await api.login(role)
@@ -84,6 +95,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   )
 
   const logout = useCallback(() => {
+    if (localStorage.getItem('sahaara.token')) {
+      void api.logout().catch(() => {
+        /* best-effort server revocation */
+      })
+    }
     localStorage.removeItem('sahaara.token')
     localStorage.removeItem('sahaara.user')
     setToken(null)

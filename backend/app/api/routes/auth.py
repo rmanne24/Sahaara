@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.security import create_access_token, get_current_user
+from app.core.security import (
+    create_access_token,
+    get_current_user,
+    revoke_session_token,
+)
 from app.db.session import get_db
 from app.models import User
 from app.schemas import DemoLoginRequest, GoogleLoginRequest, ProfileUpdateRequest
 from app.serializers import user_dict
-from app.services.google_auth import GoogleAuthError, verify_google_id_token
+from app.services.google_auth import GoogleAuthError, google_configured, verify_google_id_token
 
 logger = logging.getLogger("sahaara.auth")
 
@@ -42,20 +46,32 @@ def demo_login(payload: DemoLoginRequest, db: Session = Depends(get_db)) -> dict
     if payload.user_id:
         user = db.get(User, payload.user_id)
     elif payload.email:
-        user = db.scalar(select(User).where(User.email == str(payload.email)))
+        user = db.scalar(
+            select(User).where(User.email == str(payload.email).strip().lower())
+        )
     else:
         user = db.scalar(
-            select(User).where(User.role == payload.role, User.is_demo.is_(True)).order_by(User.created_at)
+            select(User)
+            .where(User.role == payload.role, User.is_demo.is_(True))
+            .order_by(User.created_at)
         )
-    if not user:
-        raise HTTPException(status_code=404, detail="No demo account for that role. Reset the demo first.")
+    if not user or not user.is_demo:
+        raise HTTPException(
+            status_code=404,
+            detail="No demo account for that role. Reset the demo first.",
+        )
     if user.role != payload.role and not payload.user_id:
         raise HTTPException(status_code=400, detail="That account has a different role.")
     if payload.language:
         user.language = payload.language
         db.commit()
-    token, expires_at = create_access_token(user)
-    return {"access_token": token, "token_type": "bearer", "expires_at": expires_at, "user": user_dict(user)}
+    token, expires_at = create_access_token(user, db=db, provider="demo")
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "user": user_dict(user),
+    }
 
 
 @router.get("/auth/providers")
@@ -65,11 +81,10 @@ def auth_providers() -> dict:
     The frontend reads this before loading Google Identity Services, so the
     Google button only appears when the server actually has a client id.
     """
-    client_id = (settings.GOOGLE_CLIENT_ID or "").strip() or None
     return {
         "google": {
-            "enabled": bool(client_id),
-            "client_id": client_id,
+            "enabled": google_configured(),
+            "client_id": settings.GOOGLE_CLIENT_ID.strip() if google_configured() else None,
         },
         "demo": {"enabled": True},
     }
@@ -77,7 +92,7 @@ def auth_providers() -> dict:
 
 @router.post("/auth/google")
 def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)) -> dict:
-    """Sign in with a Google ID token, creating a ready-to-use demo claim on first use."""
+    """Sign in with a verified Google ID token, creating a starter claim on first use."""
     try:
         profile = verify_google_id_token(payload.credential)
     except GoogleAuthError as exc:
@@ -85,31 +100,53 @@ def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)) -> 
             status_code=503 if exc.unavailable else 401, detail=str(exc)
         ) from exc
 
-    user = db.scalar(select(User).where(User.email == profile["email"]))
+    user = db.scalar(select(User).where(User.google_sub == profile["sub"]))
     created = False
+
     if not user:
-        user = User(
-            full_name=profile["full_name"],
-            email=profile["email"],
-            role="senior",
-            language="en",
-            is_demo=False,
-            accessibility={"large_text": False, "high_contrast": False},
-        )
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-        created = True
-        try:
-            from app.scripts.seed import seed_personal_claim
+        existing_by_email = db.scalar(select(User).where(User.email == profile["email"]))
+        if existing_by_email:
+            if existing_by_email.is_demo:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This email belongs to a demo account and cannot be linked to Google sign-in.",
+                )
+            if existing_by_email.google_sub and existing_by_email.google_sub != profile["sub"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This email is already linked to a different Google account.",
+                )
+            existing_by_email.google_sub = profile["sub"]
+            existing_by_email.auth_provider = "google"
+            if not existing_by_email.full_name:
+                existing_by_email.full_name = profile["full_name"]
+            db.commit()
+            db.refresh(existing_by_email)
+            user = existing_by_email
+        else:
+            user = User(
+                full_name=profile["full_name"],
+                email=profile["email"],
+                role="senior",
+                language="en",
+                auth_provider="google",
+                google_sub=profile["sub"],
+                is_demo=False,
+                accessibility={"large_text": False, "high_contrast": False},
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+            created = True
+            try:
+                from app.scripts.seed import seed_personal_claim
 
-            seed_personal_claim(db, user)
-        except Exception:  # noqa: BLE001
-            # The account still works; the senior can start a claim from onboarding.
-            logger.exception("Could not prepare a starter claim for user %s", user.id)
-            db.rollback()
+                seed_personal_claim(db, user)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not prepare a starter claim for %s", user.email)
+                db.rollback()
 
-    token, expires_at = create_access_token(user)
+    token, expires_at = create_access_token(user, db=db, provider="google")
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -118,6 +155,19 @@ def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)) -> 
         "provider": "google",
         "created": created,
     }
+
+
+@router.post("/auth/logout")
+def logout(
+    authorization: str | None = Header(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Revoke the active bearer session immediately."""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        revoke_session_token(token, db)
+    return {"logged_out": True, "user_id": user.id}
 
 
 @router.get("/auth/me")
